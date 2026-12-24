@@ -29,7 +29,7 @@ public interface Storage extends AutoCloseable {
 
     Optional<SocialSettings> loadSettings(UUID playerUuid);
 
-    void saveSettings(SocialSettings settings);
+    boolean saveSettings(SocialSettings settings);
 
     Optional<UUID> findUuidByName(String playerName);
 
@@ -49,7 +49,7 @@ public interface Storage extends AutoCloseable {
 
     List<FriendRequest> loadOutgoingRequests(UUID senderUuid, long nowMillis);
 
-    void saveFriendRequest(FriendRequest request);
+    boolean saveFriendRequest(FriendRequest request);
 
     boolean deleteFriendRequest(UUID senderUuid, UUID targetUuid);
 
@@ -61,11 +61,11 @@ public interface Storage extends AutoCloseable {
 
     Optional<CustomChannel> loadChannelByName(String normalizedName);
 
-    void saveChannel(CustomChannel channel);
+    boolean saveChannel(CustomChannel channel);
 
     boolean deleteChannel(UUID channelId);
 
-    void saveChannelMember(UUID channelId, ChannelMember member);
+    boolean saveChannelMember(UUID channelId, ChannelMember member);
 
     boolean deleteChannelMember(UUID channelId, UUID memberUuid);
 }

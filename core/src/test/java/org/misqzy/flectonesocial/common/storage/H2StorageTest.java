@@ -69,9 +69,12 @@ class H2StorageTest {
 
         Friendship f = Friendship.of(a, b, now);
         assertTrue(storage.saveFriendship(f));
+        // Duplicate insert must be ignored (return false) and preserve original created_at
+        assertFalse(storage.saveFriendship(Friendship.of(a, b, now + 99_999L)));
         List<Friendship> aFriends = storage.loadFriends(a);
         assertEquals(1, aFriends.size());
         assertEquals(b, aFriends.getFirst().other(a));
+        assertEquals(now, aFriends.getFirst().createdAtMillis());
 
         assertTrue(storage.deleteFriendship(b, a)); // Reverse order should delete canonical row
         assertTrue(storage.loadFriends(a).isEmpty());

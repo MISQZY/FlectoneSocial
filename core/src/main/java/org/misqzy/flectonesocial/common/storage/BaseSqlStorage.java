@@ -122,12 +122,43 @@ public abstract class BaseSqlStorage implements Storage {
                 "PRIMARY KEY (channel_id, player_uuid)" +
                 suffix);
 
+        try (PreparedStatement stmt = conn.prepareStatement(
+                "SELECT version FROM " + tables.schemaVersion() + " WHERE id = 1");
+             ResultSet rs = stmt.executeQuery()) {
+            if (rs.next()) {
+                int existingVersion = rs.getInt(1);
+                if (existingVersion > SCHEMA_VERSION) {
+                    logger.warning("Database schema version (" + existingVersion
+                            + ") is newer than supported (" + SCHEMA_VERSION
+                            + "); continuing with best-effort compatibility.");
+                }
+            }
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "reading schema_version", e);
+        }
+
+        ensureSecondaryIndexes(conn);
+
         try (PreparedStatement stmt = conn.prepareStatement(upsertSchemaVersionSql())) {
             stmt.setInt(1, SCHEMA_VERSION);
             stmt.setString(2, pluginVersion);
             stmt.executeUpdate();
         }
     }
+
+    /**
+     * Ensures secondary indexes exist for frequent lookups (player_b friendships,
+     * incoming/expiring friend requests, and username lookup).
+     */
+    protected void ensureSecondaryIndexes(Connection conn) throws SQLException {
+        createIndexIfMissing(conn, tables.friends(), tables.prefix() + "idx_friends_player_b", "player_b");
+        createIndexIfMissing(conn, tables.friendRequests(), tables.prefix() + "idx_fr_target_expires", "target_uuid, expires_at");
+        createIndexIfMissing(conn, tables.friendRequests(), tables.prefix() + "idx_fr_expires", "expires_at");
+        createIndexIfMissing(conn, tables.settings(), tables.prefix() + "idx_settings_last_name", "last_name");
+    }
+
+    protected abstract void createIndexIfMissing(Connection conn, String tableName, String indexName, String columns)
+            throws SQLException;
 
     protected static void executeUpdate(Connection conn, String sql) throws SQLException {
         try (PreparedStatement stmt = conn.prepareStatement(sql)) {
@@ -196,7 +227,7 @@ public abstract class BaseSqlStorage implements Storage {
     }
 
     @Override
-    public void saveSettings(SocialSettings settings) {
+    public boolean saveSettings(SocialSettings settings) {
         try (Connection conn = openConnection();
              PreparedStatement stmt = conn.prepareStatement(upsertSettingsSql())) {
             stmt.setString(1, settings.uuid().toString());
@@ -207,8 +238,10 @@ public abstract class BaseSqlStorage implements Storage {
             stmt.setString(6, settings.chatMode().name());
             stmt.setString(7, settings.activeChannelName());
             stmt.executeUpdate();
+            return true;
         } catch (SQLException e) {
             PluginLog.warn(logger, "saveSettings", e);
+            return false;
         }
     }
 
@@ -339,7 +372,7 @@ public abstract class BaseSqlStorage implements Storage {
     }
 
     @Override
-    public void saveFriendRequest(FriendRequest request) {
+    public boolean saveFriendRequest(FriendRequest request) {
         try (Connection conn = openConnection();
              PreparedStatement stmt = conn.prepareStatement(upsertFriendRequestSql())) {
             stmt.setString(1, request.senderUuid().toString());
@@ -349,8 +382,10 @@ public abstract class BaseSqlStorage implements Storage {
             stmt.setLong(5, request.createdAtMillis());
             stmt.setLong(6, request.expiresAtMillis());
             stmt.executeUpdate();
+            return true;
         } catch (SQLException e) {
             PluginLog.warn(logger, "saveFriendRequest", e);
+            return false;
         }
     }
 
@@ -487,7 +522,7 @@ public abstract class BaseSqlStorage implements Storage {
     }
 
     @Override
-    public void saveChannel(CustomChannel channel) {
+    public boolean saveChannel(CustomChannel channel) {
         try (Connection conn = openConnection()) {
             boolean previousAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
@@ -516,6 +551,7 @@ public abstract class BaseSqlStorage implements Storage {
                     stmt.executeBatch();
                 }
                 conn.commit();
+                return true;
             } catch (SQLException e) {
                 conn.rollback();
                 throw e;
@@ -524,6 +560,7 @@ public abstract class BaseSqlStorage implements Storage {
             }
         } catch (SQLException e) {
             PluginLog.warn(logger, "saveChannel", e);
+            return false;
         }
     }
 
@@ -559,7 +596,7 @@ public abstract class BaseSqlStorage implements Storage {
     }
 
     @Override
-    public void saveChannelMember(UUID channelId, ChannelMember member) {
+    public boolean saveChannelMember(UUID channelId, ChannelMember member) {
         try (Connection conn = openConnection();
              PreparedStatement stmt = conn.prepareStatement(upsertChannelMemberSql())) {
             stmt.setString(1, channelId.toString());
@@ -569,8 +606,10 @@ public abstract class BaseSqlStorage implements Storage {
             stmt.setBoolean(5, member.muted());
             stmt.setLong(6, member.joinedAtMillis());
             stmt.executeUpdate();
+            return true;
         } catch (SQLException e) {
             PluginLog.warn(logger, "saveChannelMember", e);
+            return false;
         }
     }
 

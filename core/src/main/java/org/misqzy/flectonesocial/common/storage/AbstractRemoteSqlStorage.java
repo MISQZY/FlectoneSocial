@@ -167,6 +167,21 @@ public abstract class AbstractRemoteSqlStorage extends BaseSqlStorage {
     }
 
     @Override
+    protected void createIndexIfMissing(Connection conn, String tableName, String indexName, String columns)
+            throws SQLException {
+        String checkSql = "SELECT 1 FROM information_schema.statistics " +
+                "WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? LIMIT 1";
+        try (PreparedStatement stmt = conn.prepareStatement(checkSql)) {
+            stmt.setString(1, tableName);
+            stmt.setString(2, indexName);
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (rs.next()) return;
+            }
+        }
+        executeUpdate(conn, "CREATE INDEX " + indexName + " ON " + tableName + " (" + columns + ")");
+    }
+
+    @Override
     protected String tableSuffix() {
         return TABLE_SUFFIX;
     }

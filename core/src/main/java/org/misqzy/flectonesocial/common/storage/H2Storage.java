@@ -7,6 +7,7 @@ import org.misqzy.flectonesocial.common.log.PluginLog;
 import java.io.File;
 import java.sql.Connection;
 import java.sql.Driver;
+import java.sql.SQLException;
 import java.util.Properties;
 import java.util.logging.Logger;
 
@@ -60,6 +61,12 @@ public final class H2Storage extends BaseSqlStorage {
     }
 
     @Override
+    protected void createIndexIfMissing(Connection conn, String tableName, String indexName, String columns)
+            throws SQLException {
+        executeUpdate(conn, "CREATE INDEX IF NOT EXISTS " + indexName + " ON " + tableName + " (" + columns + ")");
+    }
+
+    @Override
     protected String tableSuffix() {
         return ")";
     }
@@ -99,6 +106,6 @@ public final class H2Storage extends BaseSqlStorage {
 
     @Override
     protected String insertFriendshipIgnoreSql() {
-        return "MERGE INTO " + tables.friends() + " (player_a, player_b, created_at) KEY(player_a, player_b) VALUES (?, ?, ?)";
+        return "INSERT IGNORE INTO " + tables.friends() + " (player_a, player_b, created_at) VALUES (?, ?, ?)";
     }
 }

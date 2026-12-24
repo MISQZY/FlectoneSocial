@@ -23,7 +23,18 @@ public final class StorageFactory {
         };
     }
 
+    public static Storage createFallback(Logger logger, File dataFolder, StorageConfig config,
+                                         JdbcDriverProvider driverProvider) {
+        String fileName = (config != null && config.fileName() != null && !config.fileName().isBlank())
+                ? config.fileName()
+                : "flectonesocial";
+        String prefix = (config != null && config.sqlSettings() != null)
+                ? config.sqlSettings().tablePrefix()
+                : "fs_";
+        return new H2Storage(logger, dataFolder, fileName, prefix, BuildVersion.VERSION, driverProvider);
+    }
+
     public static Storage createFallback(Logger logger, File dataFolder, JdbcDriverProvider driverProvider) {
-        return new H2Storage(logger, dataFolder, "flectonesocial", "fs_", BuildVersion.VERSION, driverProvider);
+        return createFallback(logger, dataFolder, null, driverProvider);
     }
 }
