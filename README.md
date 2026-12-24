@@ -21,28 +21,31 @@
   <h1>FlectoneSocial – Friends, Parties & Custom Channels for FlectonePulse!</h1>
 
   <p>
-    Official-style <strong>FlectonePulse 1.16.0+</strong> addon providing dynamic social groups,
-    interactive MiniMessage lists, permission-based limits, and cross-server sync over FlectonePulse's native Proxy &amp; Redis bus.
+    Native <strong>FlectonePulse 1.16.0+</strong> addon providing dynamic social groups,
+    native FlectonePulse chat types (<code>party</code>, <code>friends</code>, <code>channel</code>) integrated into <code>/chatsetting</code>,
+    paginated FlectonePulse-styled lists, relational placeholders, dynamic limits, and cross-server sync over Proxy &amp; Redis.
   </p>
 </div>
 
 ## What is FlectoneSocial?
 
-**FlectoneSocial** extends [FlectonePulse](https://github.com/Flectone/FlectonePulse) with the social layer that core chat plugins leave out: **persistent friends**, **temporary parties**, and **player-created chat channels** — built on the same asynchronous, modular philosophy as FlectonePulse and `FlectoneGrowth`.
+**FlectoneSocial** extends [FlectonePulse](https://github.com/Flectone/FlectonePulse) with the social layer that core chat plugins leave out: **persistent friends**, **temporary parties**, and **player-created chat channels** (with full Unicode/Cyrillic support) — built on the same asynchronous, modular philosophy as FlectonePulse and `FlectoneGrowth`.
 
-Every message flows through FlectonePulse's native `MessageDispatcher` and `MessagePipeline`, so `<fcolor:N>`, MiniMessage, per-player client localization (`by_player`), mutes, ignores, vanish, and `/spy` work out of the box.
+Social chats (`party`, `friends`, `channel`) are registered **directly into FlectonePulse's native `message.yml → chat.types`**, `permission.yml`, `command.yml → chatsetting`, and `localizations/*.yml`, and rendered through `MessagePipeline.messageTag` + `<display_name>` — so triggers, sounds, cooldowns, `<fcolor:N>`, emojis, `%item%`, `%coords%`, per-player localization (`by_player`), mutes, ignores, vanish, and `/spy` work natively out of the box.
 
 ### Why FlectoneSocial?
 
 | Feature | FlectoneSocial | Standalone social plugin |
 |---|:---:|:---:|
-| Native FlectonePulse 1.16.0+ Addon (`@Addon`, `AddonConfigRegistry`) | ✅ | ❌ |
+| Native FlectonePulse 1.16.0+ Addon (`@Addon`, `AddonConfigRegistry`, `EnableEvent(INIT)`) | ✅ | ❌ |
+| Registers `party`, `friends`, `channel` natively in `message.yml → chat.types` &amp; `/chatsetting` | ✅ | ❌ |
 | Fully asynchronous SQL I/O (H2, MySQL, MariaDB via HikariCP + Libby) | ✅ | ⚠️ |
 | Cross-server sync via FlectonePulse Proxy &amp; Redis (no extra proxy jar!) | ✅ | ❌ |
 | Works on Paper, Spigot, Folia, Fabric, NeoForge, Sponge &amp; Hytale | ✅ | ❌ |
 | Respects FlectonePulse Mute, Ignore, Vanish &amp; `/spy` natively | ✅ | ❌ |
-| Per-player client language (`en_us` / `ru_ru` in `localizations/*.yml`) | ✅ | ❌ |
-| Interactive MiniMessage lists (`<click>`, `<hover>`) &amp; Cloud tab-completion | ✅ | ⚠️ |
+| Per-player client language (`en_us` / `ru_ru`) &amp; customizable localized roles | ✅ | ❌ |
+| Native FlectonePulse paginated lists (`▋`, `← Page: X/Y →`, `<target>`) &amp; Brigadier tab-complete | ✅ | ⚠️ |
+| Relational `<same_party>` / `<same_friend>` tags (supporting `<fcolor:N>`) &amp; PAPI `%rel_*%` | ✅ | ❌ |
 | Dynamic permission-based limits (LuckPerms / Vault / PermissionChecker) | ✅ | ⚠️ |
 | Atomic hot-reload without leaking DB connection pools | ✅ | ❌ |
 
@@ -56,17 +59,17 @@ Every message flows through FlectonePulse's native `MessageDispatcher` and `Mess
 | Comparison | `FlectoneSocial-Addon-<ver>.jar` | `FlectoneSocial-Bukkit-<ver>.jar` |
 |---|:---:|:---:|
 | **Install folder** | `FlectonePulse/addons/` | `plugins/` |
-| **How it loads** | Discovered by FlectonePulse via `flectonepulse.yml` (`AddonClassLoader`) | Loaded as a Bukkit plugin via `plugin.yml`, hooks via `AddonRegistry.register()` |
+| **How it loads** | Discovered by FlectonePulse via `flectonepulse.yml` (`AddonClassLoader`) | Loaded as a Bukkit plugin via `plugin.yml`, hooks early via `EnableEvent(INIT)` + `AddonRegistry.register()` |
 | **Supported platforms** | **All** FlectonePulse platforms: Paper, Spigot, Folia, **Fabric, NeoForge, Sponge, Hytale** | **Spigot, Paper, Purpur, Folia** |
 | **`storage.yml` &amp; H2 DB location** | `FlectonePulse/addons/flectonesocial/` | `plugins/FlectoneSocial/` |
-| **Friends, Parties, Channels, Cross-Server Sync, `<party_name>` tags** | ✅ Identical | ✅ Identical |
-| **`PlaceholderAPI` (`%flectonesocial_*%`)** | ❌ Not available | ✅ Built-in |
+| **Friends, Parties, Channels, Native Chats, Cross-Server Sync, `<party_name>` / `<same_party>` tags** | ✅ Identical | ✅ Identical |
+| **`PlaceholderAPI` (`%flectonesocial_*%` &amp; `%rel_flectonesocial_*%`)** | ❌ Not available | ✅ Built-in |
 | **Bukkit Public API (`ServicesManager`) &amp; Bukkit Events** | ❌ Not available | ✅ Built-in |
 | **Dynamic LuckPerms limits** | Configured tiers in `config.yml` + `.unlimited` | **Any arbitrary number** (`flectonesocial.friends.limit.137`) via `Player#getEffectivePermissions()` |
 | **Delayed Pulse startup / runtime restart hook** | Managed directly by FlectonePulse | Safe `FlectonePulseLifecycleHook` (Folia-ready, survives restarts &amp; reloads) |
 
 **Rule of thumb:**
-* Running **Paper / Purpur / Spigot / Folia**? → Use **`FlectoneSocial-Bukkit`** (everything from standalone + PlaceholderAPI + Bukkit API/Events + arbitrary LuckPerms numeric limits).
+* Running **Paper / Purpur / Spigot / Folia**? → Use **`FlectoneSocial-Bukkit`** (everything from standalone + PlaceholderAPI + relational `%rel_*%` + Bukkit API/Events + arbitrary LuckPerms numeric limits).
 * Running **Fabric / NeoForge / Sponge / Hytale** (or want a pure cross-platform jar in `addons/`)? → Use **`FlectoneSocial-Addon`**.
 
 ---
@@ -81,24 +84,25 @@ Every message flows through FlectonePulse's native `MessageDispatcher` and `Mess
 
 ## 📁 Configuration &amp; Storage
 
-FlectoneSocial uses a **hybrid configuration layout**:
+FlectoneSocial integrates cleanly into FlectonePulse's native files without duplicating settings:
 
-| File | Managed by | Purpose |
-|---|---|---|
-| `FlectonePulse/config.yml` (`addons.flectonesocial`) | FlectonePulse `AddonConfigRegistry` | Feature toggles, triggers (`@f`, `@p`, `#`), moderation hooks (`respect_mutes`, `respect_ignores`, `respect_vanish`, `spy_social_chat`), limit tiers |
-| `FlectonePulse/message.yml` (`addons.flectonesocial`) | FlectonePulse `AddonConfigRegistry` | Chat &amp; notification destinations (`CHAT`, `ACTION_BAR`, etc.) |
-| `FlectonePulse/command.yml` (`addons.flectonesocial`) | FlectonePulse `AddonConfigRegistry` | Command aliases |
-| `FlectonePulse/permission.yml` (`addons.flectonesocial`) | FlectonePulse `AddonConfigRegistry` | Base permission nodes &amp; defaults |
-| `FlectonePulse/localizations/en_us.yml`, `ru_ru.yml` | FlectonePulse `AddonConfigRegistry` | Fully customizable MiniMessage templates &amp; interactive buttons |
-| `storage.yml` (in addon/plugin data folder) | FlectoneSocial | SQL backend (`H2`, `MYSQL`, `MARIADB`), table prefix, HikariCP pool settings |
+| File &amp; Section | Purpose |
+|---|---|
+| `FlectonePulse/config.yml` → `addons.flectonesocial` | Core switches, `proxy_sync`, moderation hooks (`respect_mutes`, `respect_ignores`, `respect_vanish`, `spy_social_chat`), limit tiers, and limits for friends/parties/channels |
+| `FlectonePulse/message.yml` → `chat.types.{party, friends, channel}` | **Native FlectonePulse chats**: `enable`, `trigger` (`@p`, `@f`, `#`), `priority`, `range`, `destination`, `cooldown`, `sound`, `null_receiver` |
+| `FlectonePulse/message.yml` → `addons.flectonesocial` | Command/notification destinations and optional relational tags (`placeholders.same_party`, `placeholders.same_friend`) |
+| `FlectonePulse/command.yml` → `addons.flectonesocial` &amp; `chatsetting.menu.chat.types` | Command aliases, `per_page` list sizes, and `/chatsetting` GUI chat entries (`party`, `friends`, `channel`) |
+| `FlectonePulse/permission.yml` → `addons.flectonesocial` &amp; `message.chat.types` | Command permissions and native chat permissions (`cooldown_bypass`, `sound`) |
+| `FlectonePulse/localizations/*.yml` → `addons.flectonesocial`, `message.chat.types`, `command.chatsetting.menu.chat.types` | Localized messages, paginated list templates, customizable `roles` (`party.*`, `channel.*`), chat formats, and `/chatsetting` descriptions |
+| `storage.yml` (in addon/plugin data folder) | SQL backend (`H2`, `MYSQL`, `MARIADB`), table prefix, HikariCP pool settings |
 
-> SQL JDBC drivers (`H2`, `MySQL`, `MariaDB`) are downloaded lazily at runtime into `libs/` with pinned SHA-256 verification inside an isolated classloader (via Libby), keeping the JAR lean (~870 KB).
+> SQL JDBC drivers (`H2`, `MySQL`, `MariaDB`) are downloaded lazily at runtime into `libs/` with pinned SHA-256 verification inside an isolated classloader (via Libby).
 
 ---
 
 ## 💬 Commands &amp; Features
 
-All commands are registered via FlectonePulse's Cloud `CommandRegistry` with **context-aware tab-completion** (online vanish-aware players, incoming requests, friends, open party leaders, party members, joinable/joined/moderated channels, and channel members).
+All commands use FlectonePulse's native `SingleMessageParser` / `MessageParser` for full **Brigadier tab-completion** (vanish-aware online players, incoming requests, friends, open party leaders, party members, joinable/joined/moderated channels, channel members, and page numbers).
 
 ### 🤝 Friends (`/friend`, `/friends`, `/f`)
 | Command / Trigger | Description |
@@ -106,10 +110,10 @@ All commands are registered via FlectonePulse's Cloud `CommandRegistry` with **c
 | `/friend add <player>` | Send a friend request (mutual requests auto-accept) |
 | `/friend accept <player>` / `deny <player>` | Accept or deny an incoming friend request |
 | `/friend remove <player>` | Remove a friend |
-| `/friend list` | Interactive list with online status, hover tooltips &amp; clickable `[✉]`, `[+Party]`, `[✕]` |
-| `/friend requests` | View incoming (clickable `[Accept]` / `[Deny]`) and outgoing requests |
+| `/friend [list] [page]` | Paginated FlectonePulse-style list with native `<target>` display names, `[+Party]`, and `✕` |
+| `/friend requests [page]` | Paginated incoming (`[Accept]` / `[Deny]`) and outgoing requests |
 | `/friend toggle <requests\|notify\|party>` | Toggle incoming friend requests, join/quit notifications, or party invites |
-| `/friend chat [message]` / `/fc [message]` / `@f <msg>` | Send a message to online friends or toggle persistent Friends chat mode |
+| `/friend chat [message]` / `@f <msg>` / `/chatsetting` | Send a message to online friends or toggle native `friends` chat |
 
 ### 🎉 Parties (`/party`, `/p`)
 | Command / Trigger | Description |
@@ -117,26 +121,26 @@ All commands are registered via FlectonePulse's Cloud `CommandRegistry` with **c
 | `/party create [name]` | Create a new temporary party |
 | `/party invite <player>` / `accept [sender]` | Invite a player or accept a pending party invite |
 | `/party open` / `/party join <leader>` | Toggle open party mode and let players join directly without an invite |
-| `/party list` | Interactive roster (`size/max`) with leader controls (`[↑]`/`[↓]`, `[★]`, `[✕]`) |
+| `/party [list] [page]` | Paginated roster (`size/max`) with localized roles and leader controls (`↑`/`↓`, `★`, `✕`) |
 | `/party promote <player>` / `demote <player>` | Promote/demote party moderators |
 | `/party kick <player>` / `transfer <player>` | Kick a member or transfer leadership |
 | `/party leave` / `disband` | Leave (auto-promotes next leader) or disband the party |
-| `/party chat [message]` / `/pc [message]` / `@p <msg>` | Send party chat or toggle persistent Party chat mode |
+| `/party chat [message]` / `@p <msg>` / `/chatsetting` | Send party chat or toggle native `party` chat |
 
 > Offline parties are automatically disbanded after `parties.disband_empty_seconds` (checked every 15s).
 
 ### 🏠 Custom Channels (`/channel`, `/ch`, `/room`)
 | Command / Trigger | Description |
 |---|---|
-| `/channel create <name> [tag] [password]` | Create a persistent SQL-backed room with optional salted SHA-256 password |
+| `/channel create <name> [tag] [password]` | Create a persistent SQL-backed room (supports Latin, Cyrillic &amp; Unicode names, optional salted SHA-256 password) |
 | `/channel join <name> [password]` / `leave <name>` | Join or leave a channel (valid invite bypasses private/password restrictions) |
-| `/channel list` | Interactive list with hover info and clickable `[Join]` / `[Chat]` / `[Info]` |
-| `/channel info <name>` | View channel owner, tag, visibility, lock status, and members with roles |
+| `/channel [list] [page]` | Paginated list with hover info and clickable `[Join]` / `[Chat]` / `[Info]` |
+| `/channel info <name>` | View channel owner, tag, visibility, lock status, and members with localized roles |
 | `/channel invite <name> <player>` | Invite a player to a private or locked channel |
 | `/channel kick <name> <player>` / `mute <name> <player>` | Kick or toggle mute for a member |
 | `/channel promote` / `demote` / `transfer` | Manage channel moderators and ownership |
 | `/channel visibility <name>` / `password <name> [pass]` | Toggle public/private visibility or update/remove password |
-| `/channel chat <name> [msg]` / `/cc [msg]` / `#<name> <msg>` | Send a channel message or toggle persistent Channel chat mode |
+| `/channel chat <name> [msg]` / `#<name> <msg>` / `/chatsetting` | Send a channel message or toggle native `channel` chat |
 
 ### 🛠️ Admin (`/flectonesocial`, `/fsocial`)
 | Command | Description |
@@ -150,9 +154,9 @@ All commands are registered via FlectonePulse's Cloud `CommandRegistry` with **c
 
 | Permission | Default | Description |
 |---|:---:|---|
-| `flectonesocial.friend` | `TRUE` | Access to `/friend` &amp; `/fc` |
-| `flectonesocial.party` | `TRUE` | Access to `/party` &amp; `/pc` |
-| `flectonesocial.channel` | `TRUE` | Access to `/channel` &amp; `/cc` |
+| `flectonesocial.friend` | `TRUE` | Access to `/friend` &amp; `friends` chat |
+| `flectonesocial.party` | `TRUE` | Access to `/party` &amp; `party` chat |
+| `flectonesocial.channel` | `TRUE` | Access to `/channel` &amp; `channel` chat |
 | `flectonesocial.channel.create` | `TRUE` | Create custom channels |
 | `flectonesocial.admin` | `OP` | `/flectonesocial reload\|status`, bypass channel privacy &amp; admin delete |
 
@@ -165,16 +169,23 @@ The highest granted numeric node wins over the default in `config.yml`.
 
 ---
 
-## 🏷️ Tags, Placeholders &amp; Developer API
+## 🏷️ Tags, Relational Placeholders &amp; Developer API
 
 ### Built-in MiniMessage Tags (all platforms)
 Usable anywhere in FlectonePulse (chat format, TAB, sidebar, bubbles, nameplates):
-`<party_name>` · `<party_size>` · `<channel_name>` · `<channel_tag>` · `<friends_online>`
+* Standard tags: `<party_name>` · `<party_size>` · `<channel_name>` · `<channel_tag>` · `<friends_online>`
+* Optional relational tags (configured in `message.yml → addons.flectonesocial.placeholders`, expanded before `<fcolor:N>`):
+  * `<same_party>` — inserts configured `in_party` text/tag (e.g. `"<fcolor:2>"` or `"<fcolor:2>[Party] "`) when sender and viewer are in the same party
+  * `<same_friend>` — inserts configured `is_friend` text/tag when sender and viewer are friends
 
 ### PlaceholderAPI (Bukkit build)
-* `%flectonesocial_friends_count%` / `%flectonesocial_friends_online%`
-* `%flectonesocial_party_in%` / `%flectonesocial_party_name%` / `%flectonesocial_party_size%` / `%flectonesocial_party_leader%`
-* `%flectonesocial_channel%` / `%flectonesocial_channel_tag%` / `%flectonesocial_chat_mode%`
+* Player placeholders:
+  * `%flectonesocial_friends_count%` / `%flectonesocial_friends_online%`
+  * `%flectonesocial_party_in%` / `%flectonesocial_party_name%` / `%flectonesocial_party_size%` / `%flectonesocial_party_leader%`
+  * `%flectonesocial_channel%` / `%flectonesocial_channel_tag%` / `%flectonesocial_chat_mode%`
+* Relational placeholders:
+  * `%rel_flectonesocial_same_party%` / `%rel_flectonesocial_same_party_bool%`
+  * `%rel_flectonesocial_same_friend%` / `%rel_flectonesocial_same_friend_bool%`
 
 ### Bukkit Public API &amp; Events (Bukkit build)
 * Service registered in `Bukkit.getServicesManager()`: `org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPI`
@@ -187,8 +198,8 @@ Usable anywhere in FlectonePulse (chat format, TAB, sidebar, bubbles, nameplates
 ```text
 FlectoneSocial/
 ├── core/              # Pure Java 21 domain, services, SQL storage (H2/MySQL/MariaDB), SyncMessageCodec, SocialCore DI
-├── pulse-addon/       # Standalone FlectonePulse 1.16.0 addon (@Addon, AddonInitializer, Cloud commands, listeners)
-└── minecraft/bukkit/  # Bukkit/Paper/Folia wrapper (LifecycleHook, PlaceholderAPI, LuckPerms resolver, Bukkit API/Events)
+├── pulse-addon/       # Standalone FlectonePulse 1.16.0 addon (@Addon, AddonInitializer, PulseChatRegistrar, Cloud commands, listeners)
+└── minecraft/bukkit/  # Bukkit/Paper/Folia wrapper (EarlyInitListener, LifecycleHook, PlaceholderAPI, LuckPerms resolver, Bukkit API/Events)
 ```
 
 Requires Java 21 and `net.flectone.pulse:api:1.16.0` (published in `mavenLocal()` until 1.16.0 lands on Maven Central):

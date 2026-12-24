@@ -24,10 +24,14 @@ class PulseAddonUnitTest {
     @Test
     void escapesUntrustedMiniMessageTags() {
         String rendered = PulseMessageSender.applyPlaceholders(
-                "<fcolor:1>Hello <target>!",
-                Map.of("target", "<red><click:run_command:/op me>Evil</click>")
+                "<fcolor:1>Hello <target> <role>!",
+                Map.of("target", "<red><click:run_command:/op me>Evil</click>"),
+                Map.of("role", "<color:#ffd500>★ Лидер</color>")
         );
-        assertEquals("<fcolor:1>Hello \\<red>\\<click:run_command:/op me>Evil\\</click>!", rendered);
+        assertEquals(
+                "<fcolor:1>Hello \\<red>\\<click:run_command:/op me>Evil\\</click> <color:#ffd500>★ Лидер</color>!",
+                rendered
+        );
     }
 
     @Test

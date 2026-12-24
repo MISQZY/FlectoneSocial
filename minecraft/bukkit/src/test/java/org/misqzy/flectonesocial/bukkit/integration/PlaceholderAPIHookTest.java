@@ -4,6 +4,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.misqzy.flectonesocial.addon.config.SocialMessageConfig;
 import org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPIImpl;
 import org.misqzy.flectonesocial.common.config.SocialFeatureConfig;
 import org.misqzy.flectonesocial.common.config.StorageConfig;
@@ -85,5 +86,52 @@ class PlaceholderAPIHookTest {
         assertEquals("BLD", hook.resolve(alice, "channel_tag"));
         assertEquals("CHANNEL", hook.resolve(alice, "chat_mode"));
         assertNull(hook.resolve(alice, "unknown_key"));
+    }
+
+    @Test
+    void resolvesRelationalPartyAndFriendPlaceholdersFromConfig() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        UUID charlie = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+        core.friends().loadPlayer(charlie, "Charlie");
+
+        core.friends().sendRequest(alice, "Alice", bob, "Bob");
+        core.friends().acceptRequest(bob, "Bob", alice);
+
+        core.parties().invite(alice, "Alice", bob, "Bob", "Группа Alice");
+        core.parties().acceptInvite(bob, "Bob", alice);
+
+        SocialMessageConfig enabledCfg = new SocialMessageConfig(
+                true, null, null,
+                new SocialMessageConfig.Placeholders(
+                        new SocialMessageConfig.SameParty(true, false, "<fcolor:2>[Группа] ", ""),
+                        new SocialMessageConfig.SameFriend(true, "<fcolor:2>♥ ", "")
+                )
+        );
+
+        var api = new FlectoneSocialAPIImpl(core, Set.of(alice, bob, charlie)::contains);
+        var hook = new PlaceholderAPIHook(api, () -> enabledCfg);
+
+        assertEquals("<fcolor:2>[Группа] ", hook.resolveRelational(alice, bob, "same_party"));
+        assertEquals("", hook.resolveRelational(alice, charlie, "same_party"));
+        assertEquals("", hook.resolveRelational(alice, alice, "same_party"));
+        assertEquals("true", hook.resolveRelational(alice, bob, "same_party_bool"));
+        assertEquals("false", hook.resolveRelational(alice, charlie, "same_party_bool"));
+        assertEquals("<fcolor:2>♥ ", hook.resolveRelational(alice, bob, "same_friend"));
+        assertEquals("", hook.resolveRelational(alice, charlie, "same_friend"));
+        assertEquals("true", hook.resolveRelational(alice, bob, "same_friend_bool"));
+
+        SocialMessageConfig disabledCfg = new SocialMessageConfig(
+                true, null, null,
+                new SocialMessageConfig.Placeholders(
+                        new SocialMessageConfig.SameParty(false, true, "<fcolor:2>", ""),
+                        new SocialMessageConfig.SameFriend(false, "<fcolor:2>", "")
+                )
+        );
+        var disabledHook = new PlaceholderAPIHook(api, () -> disabledCfg);
+        assertEquals("", disabledHook.resolveRelational(alice, bob, "same_party"));
+        assertEquals("", disabledHook.resolveRelational(alice, bob, "same_friend"));
     }
 }

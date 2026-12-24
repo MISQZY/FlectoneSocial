@@ -3,3 +3,13 @@ destination:
   type: "CHAT"
 notify_destination:
   type: "CHAT"
+placeholders:
+  same_party:
+    enable: false
+    include_self: false
+    in_party: "<fcolor:2>"
+    not_in_party: ""
+  same_friend:
+    enable: false
+    is_friend: "<fcolor:2>"
+    not_friend: ""

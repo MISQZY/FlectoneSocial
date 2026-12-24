@@ -136,6 +136,21 @@ class SocialServicesTest {
     }
 
     @Test
+    void supportsCyrillicChannelNamesAndLookup() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+
+        var created = core.channels().createChannel(alice, "Alice", "Торговля", "ТОРГ", null, true);
+        assertEquals(ChannelService.Status.SUCCESS, created.status());
+        assertEquals("Торговля", created.channel().name());
+        assertEquals("ТОРГ", created.channel().tag());
+
+        assertTrue(core.channels().getChannel("торговля").isPresent());
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().joinChannel(bob, "Bob", "торговля", null, false).status());
+    }
+
+    @Test
     void partyOpenToggleAndDirectJoin() {
         UUID alice = UUID.randomUUID();
         UUID bob = UUID.randomUUID();

@@ -30,6 +30,7 @@ public final class PulseProxyMessenger implements NetworkMessenger, PulseListene
     private volatile ProxySender proxySender;
     private volatile FPlayerService fPlayerService;
     private volatile Consumer<SyncMessage> incomingHandler;
+    private volatile boolean active = true;
 
     public PulseProxyMessenger(Logger logger) {
         this.logger = logger;
@@ -39,16 +40,23 @@ public final class PulseProxyMessenger implements NetworkMessenger, PulseListene
         this.proxyRegistry = proxyRegistry;
         this.proxySender = proxySender;
         this.fPlayerService = fPlayerService;
+        this.active = true;
+    }
+
+    public void deactivate() {
+        this.active = false;
     }
 
     @Override
     public boolean isEnabled() {
+        if (!active) return false;
         ProxyRegistry registry = this.proxyRegistry;
         return registry != null && registry.hasEnabledProxy();
     }
 
     @Override
     public void send(SyncMessage message) {
+        if (!active) return;
         ProxySender sender = this.proxySender;
         FPlayerService players = this.fPlayerService;
         if (sender == null || players == null || !isEnabled()) return;
@@ -68,7 +76,7 @@ public final class PulseProxyMessenger implements NetworkMessenger, PulseListene
 
     @Pulse
     public Event onProxyMessage(ProxyMessageEvent event) {
-        if (event.cancelled() || event.processed() || event.sentByThisServer()) return event;
+        if (!active || event.cancelled() || event.processed() || event.sentByThisServer()) return event;
         if (event.name() != ModuleName.ADDON) return event;
 
         byte[] payload = event.payload();

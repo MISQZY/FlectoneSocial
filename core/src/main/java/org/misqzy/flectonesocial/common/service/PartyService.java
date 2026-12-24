@@ -92,6 +92,12 @@ public final class PartyService {
         return partyId == null ? Optional.empty() : Optional.ofNullable(partiesById.get(partyId));
     }
 
+    public boolean areInSameParty(UUID first, UUID second) {
+        if (first == null || second == null) return false;
+        UUID firstParty = partyIdByPlayer.get(first);
+        return firstParty != null && firstParty.equals(partyIdByPlayer.get(second));
+    }
+
     public Collection<Party> allParties() {
         return List.copyOf(partiesById.values());
     }
@@ -135,6 +141,11 @@ public final class PartyService {
     }
 
     public PartyResult invite(UUID inviterUuid, String inviterName, UUID targetUuid, String targetName) {
+        return invite(inviterUuid, inviterName, targetUuid, targetName, null);
+    }
+
+    public PartyResult invite(UUID inviterUuid, String inviterName, UUID targetUuid, String targetName,
+                              String defaultPartyName) {
         SocialFeatureConfig cfg = configSupplier.get();
         if (!cfg.partiesEnabled()) return PartyResult.of(Status.FEATURE_DISABLED);
         if (inviterUuid.equals(targetUuid)) return PartyResult.of(Status.SELF_NOT_ALLOWED);
@@ -156,7 +167,10 @@ public final class PartyService {
                 UUID partyId = UUID.randomUUID();
                 Map<UUID, PartyMember> members = new LinkedHashMap<>();
                 members.put(inviterUuid, new PartyMember(inviterUuid, inviterName, PartyRole.LEADER, now));
-                party = new Party(partyId, inviterName + "'s Party", inviterUuid, false, now, members);
+                String resolvedName = (defaultPartyName == null || defaultPartyName.isBlank())
+                        ? inviterName + "'s Party"
+                        : defaultPartyName.trim();
+                party = new Party(partyId, resolvedName, inviterUuid, false, now, members);
                 partiesById.put(partyId, party);
                 partyIdByPlayer.put(inviterUuid, partyId);
                 newlyCreated = true;

@@ -1,8 +1,14 @@
 package org.misqzy.flectonesocial.bukkit;
 
+import net.flectone.pulse.AddonInitializer;
 import net.flectone.pulse.FlectonePulse;
 import net.flectone.pulse.FlectonePulseAPI;
+import net.flectone.pulse.annotation.Pulse;
+import net.flectone.pulse.listener.PulseListener;
+import net.flectone.pulse.model.event.Event;
+import net.flectone.pulse.model.event.lifecycle.EnableEvent;
 import net.flectone.pulse.platform.registry.AddonRegistry;
+import net.flectone.pulse.platform.registry.ListenerRegistry;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -16,19 +22,29 @@ import org.misqzy.flectonesocial.common.di.SocialCore;
 import org.misqzy.flectonesocial.common.event.SocialEventListener;
 import org.misqzy.flectonesocial.common.log.PluginLog;
 
+import java.lang.ref.WeakReference;
+import java.util.Optional;
+
 /**
  * Bukkit/Paper/Folia wrapper plugin for FlectoneSocial.
  *
- * <p>Uses {@link FlectonePulseLifecycleHook} to attach safely even when FlectonePulse finishes
- * enabling asynchronously after this plugin, survives {@code /flectonepulse reload}, and
- * automatically detaches/re-attaches if FlectonePulse is disabled and re-enabled at runtime.</p>
+ * <p>Hooks into FlectonePulse's {@code EnableEvent.Type.INIT} during {@link #onLoad()} when
+ * FlectonePulse is already loaded (so configs merge in a single pass and commands register
+ * before Brigadier freezes), and falls back cleanly via {@link FlectonePulseLifecycleHook}
+ * for delayed startups, {@code /flectonepulse reload}, and runtime restarts.</p>
  */
 public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePulseLifecycleHook.Callbacks {
 
     private BukkitGlobalScheduler globalScheduler;
     private FlectonePulseLifecycleHook lifecycleHook;
-    private FlectoneSocialAddon addon;
+    private volatile FlectoneSocialAddon addon;
+    private volatile boolean unloaded;
     private PlaceholderAPIHook placeholderHook;
+
+    @Override
+    public void onLoad() {
+        runSafe("hooking FlectonePulse EnableEvent(INIT)", () -> PulseAttachment.registerEarlyInitHook(this));
+    }
 
     @Override
     public void onEnable() {
@@ -38,6 +54,7 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
 
     @Override
     public void onDisable() {
+        unloaded = true;
         runSafe("shutting down FlectonePulse lifecycle hook", () -> {
             if (lifecycleHook != null) {
                 lifecycleHook.shutdown();
@@ -46,6 +63,11 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         });
         // Safeguard in case shutdown occurred while detached
         detachFromPulse(false);
+    }
+
+    @Override
+    public void onPulseInit() {
+        runSafe("early-registering FlectoneSocial addon on INIT", () -> PulseAttachment.ensureRegistered(this));
     }
 
     @Override
@@ -69,13 +91,14 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         });
         runSafe("unregistering Bukkit services", () -> Bukkit.getServicesManager().unregisterAll(this));
         runSafe("unregistering FlectonePulse addon", () -> {
-            if (addon != null) {
-                addon.setEventListener(SocialEventListener.NOOP);
+            FlectoneSocialAddon current = this.addon;
+            this.addon = null;
+            if (current != null) {
+                current.setEventListener(SocialEventListener.NOOP);
                 if (pulseStillRunning) {
-                    PulseAttachment.unregisterSilently(addon);
+                    PulseAttachment.unregisterSilently(current);
                 }
-                addon.shutdownFully();
-                addon = null;
+                current.shutdownFully();
             }
         });
     }
@@ -87,19 +110,41 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
                     + (failureMessage != null ? failureMessage : "unknown") + "); keeping current FlectoneSocial state.");
             return;
         }
-        if (addon != null) {
-            addon.setLimitResolver(new BukkitPermissionLimitResolver(addon.pulseLimitResolver()));
+        FlectoneSocialAddon current = this.addon;
+        if (current != null) {
+            if (current.core() != null) {
+                current.setLimitResolver(new BukkitPermissionLimitResolver(current.pulseLimitResolver()));
+                wireBukkitServices(current);
+            } else {
+                // Addon was disabled via addons.flectonesocial.enable: false
+                runSafe("unregistering PlaceholderAPI expansion", () -> {
+                    if (placeholderHook != null) {
+                        placeholderHook.unregister();
+                        placeholderHook = null;
+                    }
+                });
+                runSafe("unregistering Bukkit services", () -> Bukkit.getServicesManager().unregisterAll(this));
+            }
         }
-        syncPlaceholderRegistration();
         getLogger().info("FlectoneSocial refreshed after FlectonePulse reload.");
     }
 
-    private void syncPlaceholderRegistration() {
-        if (addon == null || addon.core() == null) return;
+    private void wireBukkitServices(FlectoneSocialAddon current) {
+        SocialCore core = current.core();
+        if (core == null) return;
+        FlectoneSocialAPI api = new FlectoneSocialAPIImpl(core);
+        Bukkit.getServicesManager().unregisterAll(this);
+        Bukkit.getServicesManager().register(FlectoneSocialAPI.class, api, this, ServicePriority.Normal);
+        syncPlaceholderRegistration(api);
+    }
+
+    private void syncPlaceholderRegistration(FlectoneSocialAPI api) {
         boolean papiEnabled = Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI");
         if (papiEnabled && placeholderHook == null) {
-            FlectoneSocialAPI api = new FlectoneSocialAPIImpl(addon.core());
-            placeholderHook = new PlaceholderAPIHook(api);
+            placeholderHook = new PlaceholderAPIHook(api, () -> {
+                FlectoneSocialAddon current = this.addon;
+                return current != null ? current.messageConfig() : null;
+            });
             placeholderHook.register();
         } else if (!papiEnabled && placeholderHook != null) {
             runSafe("unregistering PlaceholderAPI expansion", () -> placeholderHook.unregister());
@@ -115,26 +160,70 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         }
     }
 
+    /** Public listener class required so FlectonePulse's reflective {@code @Pulse} dispatcher can invoke it. */
+    public static final class EarlyInitListener implements PulseListener {
+        private final WeakReference<FlectoneSocialPlugin> ref;
+
+        EarlyInitListener(FlectoneSocialPlugin plugin) {
+            this.ref = new WeakReference<>(plugin);
+        }
+
+        @Pulse(priority = Event.Priority.LOW)
+        public Event onInit(EnableEvent event) {
+            FlectoneSocialPlugin p = ref.get();
+            if (p != null && !p.unloaded && event.type() == EnableEvent.Type.INIT) {
+                PulseAttachment.ensureRegistered(p);
+            }
+            return event;
+        }
+    }
+
     /** Isolated nested class keeping direct FlectonePulse types off the outer plugin's linkage boundary. */
     private static final class PulseAttachment {
         private PulseAttachment() {}
 
-        static boolean attach(FlectoneSocialPlugin plugin) {
-            if (FlectonePulseAPI.isDisabling()) return false;
+        static void registerEarlyInitHook(FlectoneSocialPlugin plugin) {
+            if (FlectonePulseAPI.isDisabling()) return;
             FlectonePulse pulse = FlectonePulseAPI.getInstance();
-            if (pulse == null || !pulse.isReady()) return false;
+            if (pulse == null || !pulse.isReady()) return;
+
+            ListenerRegistry listeners = pulse.get(ListenerRegistry.class);
+            if (listeners == null) return;
+            listeners.registerPermanent(new EarlyInitListener(plugin));
+        }
+
+        static FlectoneSocialAddon ensureRegistered(FlectoneSocialPlugin plugin) {
+            if (FlectonePulseAPI.isDisabling()) return null;
+            FlectonePulse pulse = FlectonePulseAPI.getInstance();
+            if (pulse == null || !pulse.isReady()) return null;
+
+            AddonRegistry registry = pulse.get(AddonRegistry.class);
+            Optional<AddonInitializer> existing = registry.getAddon(FlectoneSocialAddon.ADDON_KEY);
+            if (existing.isPresent()) {
+                if (existing.get() instanceof FlectoneSocialAddon sameLoaderAddon) {
+                    plugin.addon = sameLoaderAddon;
+                    return sameLoaderAddon;
+                }
+                plugin.getLogger().warning("FlectoneSocial is already loaded as a standalone addon in "
+                        + "FlectonePulse/addons/. Remove either the standalone addon jar or the Bukkit plugin jar "
+                        + "to avoid duplicate installation; skipping Bukkit wrapper registration.");
+                return null;
+            }
 
             FlectoneSocialAddon created = new FlectoneSocialAddon(
                     plugin.getDataFolder().toPath(), plugin.getLogger(), new BukkitSocialEventBridge());
-            pulse.get(AddonRegistry.class).register(created);
-            created.setLimitResolver(new BukkitPermissionLimitResolver(created.pulseLimitResolver()));
+            registry.register(created);
             plugin.addon = created;
+            return created;
+        }
 
-            SocialCore core = created.core();
-            if (core != null) {
-                FlectoneSocialAPI api = new FlectoneSocialAPIImpl(core);
-                Bukkit.getServicesManager().register(FlectoneSocialAPI.class, api, plugin, ServicePriority.Normal);
-                plugin.syncPlaceholderRegistration();
+        static boolean attach(FlectoneSocialPlugin plugin) {
+            FlectoneSocialAddon current = ensureRegistered(plugin);
+            if (current == null) return false;
+
+            if (current.core() != null) {
+                current.setLimitResolver(new BukkitPermissionLimitResolver(current.pulseLimitResolver()));
+                plugin.wireBukkitServices(current);
             }
 
             plugin.getLogger().info("FlectoneSocial Bukkit wrapper v" + BuildVersion.VERSION

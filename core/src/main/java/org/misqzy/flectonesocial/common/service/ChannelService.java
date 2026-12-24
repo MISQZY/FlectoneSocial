@@ -28,7 +28,7 @@ import java.util.regex.Pattern;
  */
 public final class ChannelService {
 
-    private static final Pattern NAME_PATTERN = Pattern.compile("^[A-Za-z0-9_\\-]{2,32}$");
+    private static final Pattern NAME_PATTERN = Pattern.compile("^[\\p{L}\\p{N}_\\-]{2,32}$");
 
     public enum Status {
         SUCCESS,

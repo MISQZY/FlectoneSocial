@@ -1,32 +1,52 @@
 package org.misqzy.flectonesocial.addon.config;
 
+import net.flectone.pulse.library.jackson.annotation.JsonPropertyDescription;
 import org.misqzy.flectonesocial.common.config.SocialFeatureConfig;
 
 import java.util.List;
 
 /**
  * Addon config section registered into FlectonePulse's {@code config.yml} under {@code addons.flectonesocial}.
+ *
+ * <p>Only core engine rules, limits, and moderation hooks live here. Chat definitions
+ * (triggers, priorities, cooldowns, sounds, destinations) live natively in FlectonePulse's
+ * {@code message.yml → chat.types}, pagination &amp; aliases live in {@code command.yml},
+ * and relational message tags live in {@code message.yml}.</p>
  */
 public record SocialAddonConfig(
+        @JsonPropertyDescription("Master switch for FlectoneSocial")
         boolean enable,
+        @JsonPropertyDescription("Synchronize friends, parties, channels, and social chat across servers via FlectonePulse Proxy/Redis")
         boolean proxySync,
+        @JsonPropertyDescription("Native FlectonePulse moderation & privacy integrations")
         Moderation moderation,
+        @JsonPropertyDescription("Permission-based limit tiers checked for standalone addon mode (flectonesocial.<type>.<N> / .unlimited)")
         Limits limits,
+        @JsonPropertyDescription("Friends system limits and notifications")
         Friends friends,
+        @JsonPropertyDescription("Party system limits and auto-disband timers")
         Parties parties,
+        @JsonPropertyDescription("Player-created custom channels limits")
         Channels channels
 ) {
 
     public record Moderation(
+            @JsonPropertyDescription("Block muted players from sending party, friend, or channel chat")
             boolean respectMutes,
+            @JsonPropertyDescription("Hide social chat messages from players who ignore the sender")
             boolean respectIgnores,
+            @JsonPropertyDescription("Respect FlectonePulse vanish in friend lists, tab-complete, and online notifications")
             boolean respectVanish,
+            @JsonPropertyDescription("Forward social chat messages to FlectonePulse /spy")
             boolean spySocialChat
     ) {}
 
     public record Limits(
+            @JsonPropertyDescription("Checked via flectonesocial.friends.limit.<N> / .unlimited (Bukkit also reads arbitrary LuckPerms numbers)")
             List<Integer> friendsTiers,
+            @JsonPropertyDescription("Checked via flectonesocial.party.size.<N> / .unlimited")
             List<Integer> partySizeTiers,
+            @JsonPropertyDescription("Checked via flectonesocial.channels.limit.<N> / .unlimited")
             List<Integer> channelsTiers
     ) {
         public List<Integer> safeFriendsTiers() {
@@ -50,43 +70,68 @@ public record SocialAddonConfig(
 
     public record Friends(
             boolean enable,
+            @JsonPropertyDescription("Default maximum friends per player (0 = unlimited)")
             int maxFriends,
+            @JsonPropertyDescription("Seconds before an unanswered friend request expires")
             long requestExpireSeconds,
-            boolean joinQuitNotify,
-            String chatTrigger
+            @JsonPropertyDescription("Notify friends when a friend joins or leaves the server")
+            boolean joinQuitNotify
     ) {}
 
     public record Parties(
             boolean enable,
+            @JsonPropertyDescription("Default maximum members in a party (0 = unlimited)")
             int maxSize,
+            @JsonPropertyDescription("Seconds before an unanswered party invite expires")
             long inviteExpireSeconds,
-            long disbandEmptySeconds,
-            String chatTrigger
+            @JsonPropertyDescription("Seconds before an all-offline party is disbanded automatically (-1 = never)")
+            long disbandEmptySeconds
     ) {}
 
     public record Channels(
             boolean enable,
+            @JsonPropertyDescription("Default maximum channels owned per player (0 = unlimited)")
             int maxPerPlayer,
+            @JsonPropertyDescription("Maximum members allowed in a single channel (0 = unlimited)")
             int maxMembers,
+            @JsonPropertyDescription("Maximum length of a channel name")
             int maxNameLength,
-            int maxTagLength,
-            String chatTrigger
+            @JsonPropertyDescription("Maximum length of a channel chat tag")
+            int maxTagLength
     ) {}
 
     public Limits safeLimits() {
         return limits != null ? limits : new Limits(null, null, null);
     }
 
+    public Friends safeFriends() {
+        return friends != null ? friends : new Friends(true, 50, 120L, true);
+    }
+
+    public Parties safeParties() {
+        return parties != null ? parties : new Parties(true, 8, 60L, 120L);
+    }
+
+    public Channels safeChannels() {
+        return channels != null ? channels : new Channels(true, 3, 50, 20, 8);
+    }
+
     public SocialFeatureConfig toFeatureConfig() {
+        return toFeatureConfig("@p", "@f", "#");
+    }
+
+    public SocialFeatureConfig toFeatureConfig(String partyTrigger, String friendTrigger, String channelTrigger) {
         Moderation m = moderation != null ? moderation : new Moderation(true, true, true, true);
-        Friends f = friends != null ? friends : new Friends(true, 50, 120L, true, "@f");
-        Parties p = parties != null ? parties : new Parties(true, 8, 60L, 120L, "@p");
-        Channels c = channels != null ? channels : new Channels(true, 3, 50, 20, 8, "#");
+        Friends f = safeFriends();
+        Parties p = safeParties();
+        Channels c = safeChannels();
         return new SocialFeatureConfig(
                 f.enable(), f.maxFriends(), f.requestExpireSeconds(), f.joinQuitNotify(),
                 p.enable(), p.maxSize(), p.inviteExpireSeconds(), p.disbandEmptySeconds(),
                 c.enable(), c.maxPerPlayer(), c.maxMembers(), c.maxNameLength(), c.maxTagLength(),
-                p.chatTrigger(), f.chatTrigger(), c.chatTrigger(),
+                partyTrigger == null ? "" : partyTrigger,
+                friendTrigger == null ? "" : friendTrigger,
+                channelTrigger == null ? "" : channelTrigger,
                 proxySync,
                 m.respectMutes(), m.respectIgnores(), m.respectVanish(), m.spySocialChat()
         );

@@ -69,19 +69,28 @@ class FlectonePulseLifecycleHookTest {
         hook.onPulseReloadSignal(true, null);
         assertEquals(1, callbacks.reloadCount.get());
 
-        // After shutdown, stray reload/ready signals are completely inert
+        // INIT signal fires early init callback
+        hook.onPulseInitSignal();
+        assertEquals(1, callbacks.initCount.get());
+
+        // After shutdown, stray reload/ready/init signals are completely inert
         hook.shutdown();
+        hook.onPulseInitSignal();
         hook.onPulseReloadSignal(true, null);
         hook.onPulseReadySignal();
+        assertEquals(1, callbacks.initCount.get());
         assertEquals(1, callbacks.reloadCount.get());
         assertFalse(hook.isAttached());
     }
 
     private static final class FakeCallbacks implements FlectonePulseLifecycleHook.Callbacks {
+        final AtomicInteger initCount = new AtomicInteger();
         final AtomicInteger attachCount = new AtomicInteger();
         final AtomicInteger detachCount = new AtomicInteger();
         final AtomicInteger reloadCount = new AtomicInteger();
         boolean lastPulseStillRunning;
+
+        @Override public void onPulseInit() { initCount.incrementAndGet(); }
 
         @Override public boolean attachToPulse() { attachCount.incrementAndGet(); return true; }
         @Override public void detachFromPulse(boolean pulseStillRunning) {

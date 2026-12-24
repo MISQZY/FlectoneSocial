@@ -53,8 +53,12 @@ public final class SocialChatDispatcher {
     }
 
     public boolean sendPartyChat(FPlayer author, String message) {
+        return sendPartyChat(author, message, true);
+    }
+
+    public boolean sendPartyChat(FPlayer author, String message, boolean reportSpy) {
         SocialFeatureConfig cfg = core.featureConfig();
-        if (!cfg.partiesEnabled()) {
+        if (!cfg.partiesEnabled() || !sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_PARTY)) {
             sender.sendSystem(author, SocialLocalization::featureDisabled, Map.of());
             return false;
         }
@@ -67,7 +71,9 @@ public final class SocialChatDispatcher {
         }
         Party party = partyOpt.get();
         Set<FPlayer> delivered = deliverPartyChatLocal(party, author, author.name(), message);
-        reportToSpy(author, "social:party", message, delivered, cfg);
+        if (reportSpy) {
+            reportToSpy(author, PulseChatRegistrar.CHAT_PARTY, message, delivered, cfg);
+        }
 
         if (cfg.proxySyncEnabled() && core.messenger().isEnabled()) {
             core.messenger().send(new SyncMessage.PartyChat(
@@ -77,15 +83,21 @@ public final class SocialChatDispatcher {
     }
 
     public boolean sendFriendChat(FPlayer author, String message) {
+        return sendFriendChat(author, message, true);
+    }
+
+    public boolean sendFriendChat(FPlayer author, String message, boolean reportSpy) {
         SocialFeatureConfig cfg = core.featureConfig();
-        if (!cfg.friendsEnabled()) {
+        if (!cfg.friendsEnabled() || !sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_FRIENDS)) {
             sender.sendSystem(author, SocialLocalization::featureDisabled, Map.of());
             return false;
         }
         if (isMuted(author, cfg)) return false;
 
         Set<FPlayer> delivered = deliverFriendChatLocal(author.uuid(), author, author.name(), message);
-        reportToSpy(author, "social:friends", message, delivered, cfg);
+        if (reportSpy) {
+            reportToSpy(author, PulseChatRegistrar.CHAT_FRIENDS, message, delivered, cfg);
+        }
 
         if (cfg.proxySyncEnabled() && core.messenger().isEnabled()) {
             core.messenger().send(new SyncMessage.FriendChat(
@@ -95,8 +107,12 @@ public final class SocialChatDispatcher {
     }
 
     public boolean sendChannelChat(FPlayer author, String channelName, String message) {
+        return sendChannelChat(author, channelName, message, true);
+    }
+
+    public boolean sendChannelChat(FPlayer author, String channelName, String message, boolean reportSpy) {
         SocialFeatureConfig cfg = core.featureConfig();
-        if (!cfg.channelsEnabled()) {
+        if (!cfg.channelsEnabled() || !sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_CHANNEL)) {
             sender.sendSystem(author, SocialLocalization::featureDisabled, Map.of());
             return false;
         }
@@ -119,7 +135,9 @@ public final class SocialChatDispatcher {
         }
 
         Set<FPlayer> delivered = deliverChannelChatLocal(channel, author, author.name(), message);
-        reportToSpy(author, "social:" + channel.name(), message, delivered, cfg);
+        if (reportSpy) {
+            reportToSpy(author, PulseChatRegistrar.CHAT_CHANNEL + ":" + channel.name(), message, delivered, cfg);
+        }
         eventListener.onChannelMessage(channel, author.uuid(), author.name(), message);
 
         if (cfg.proxySyncEnabled() && core.messenger().isEnabled()) {
@@ -204,7 +222,7 @@ public final class SocialChatDispatcher {
                 receivers.add(member);
             }
         }
-        sender.sendChat(senderPlayer, receivers, loc -> loc.party().chatFormat(),
+        sender.sendChat(senderPlayer, receivers, PulseChatRegistrar.CHAT_PARTY,
                 Map.of("sender", senderName, "party", party.name()), message);
         return receivers;
     }
@@ -223,7 +241,7 @@ public final class SocialChatDispatcher {
                 receivers.add(friend);
             }
         }
-        sender.sendChat(senderPlayer, receivers, loc -> loc.friend().chatFormat(),
+        sender.sendChat(senderPlayer, receivers, PulseChatRegistrar.CHAT_FRIENDS,
                 Map.of("sender", senderName), message);
         return receivers;
     }
@@ -238,7 +256,7 @@ public final class SocialChatDispatcher {
                 receivers.add(member);
             }
         }
-        sender.sendChat(senderPlayer, receivers, loc -> loc.channel().chatFormat(),
+        sender.sendChat(senderPlayer, receivers, PulseChatRegistrar.CHAT_CHANNEL,
                 Map.of("sender", senderName, "channel", channel.name(), "tag", channel.tag()), message);
         return receivers;
     }

@@ -40,6 +40,12 @@ public final class FlectonePulseLifecycleHook implements Listener {
     private static final int MAX_POLLS = 60;
 
     public interface Callbacks {
+        /**
+         * Optional early hook invoked synchronously during {@code EnableEvent.Type.INIT}
+         * (before FlectonePulse merges addon configs and initializes commands).
+         */
+        default void onPulseInit() {}
+
         /** Attempts to register the addon and Bukkit integrations. Returns {@code true} when attached. */
         boolean attachToPulse();
 
@@ -138,6 +144,15 @@ public final class FlectonePulseLifecycleHook implements Listener {
                 bridge.logger().info("FlectonePulse disabled; detaching FlectoneSocial until FlectonePulse restarts.");
                 callbacks.detachFromPulse(false);
             }
+        }
+    }
+
+    void onPulseInitSignal() {
+        if (disabled) return;
+        try {
+            callbacks.onPulseInit();
+        } catch (RuntimeException | LinkageError e) {
+            bridge.logger().warning("Error during FlectonePulse INIT hook: " + PluginLog.describe(e));
         }
     }
 
@@ -288,8 +303,12 @@ public final class FlectonePulseLifecycleHook implements Listener {
         public Event onEnable(EnableEvent event) {
             try {
                 FlectonePulseLifecycleHook hook = owner.get();
-                if (hook != null && !hook.disabled && event.type() == EnableEvent.Type.READY) {
-                    hook.onPulseReadySignal();
+                if (hook != null && !hook.disabled) {
+                    if (event.type() == EnableEvent.Type.INIT) {
+                        hook.onPulseInitSignal();
+                    } else if (event.type() == EnableEvent.Type.READY) {
+                        hook.onPulseReadySignal();
+                    }
                 }
             } catch (RuntimeException | LinkageError ignored) {
                 // Never propagate exceptions back into FlectonePulse's event bus

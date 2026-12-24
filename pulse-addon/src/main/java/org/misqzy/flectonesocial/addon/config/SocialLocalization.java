@@ -10,11 +10,56 @@ public record SocialLocalization(
         String featureDisabled,
         String reloaded,
         String chatModeSet,
+        String settingUpdated,
+        String usage,
+        String nullPage,
         String statusFormat,
+        Labels labels,
+        Roles roles,
         FriendMessages friend,
         PartyMessages party,
         ChannelMessages channel
 ) {
+
+    public record Labels(
+            String enabled,
+            String disabled,
+            String statusOk,
+            String statusError,
+            String proxyEnabled,
+            String proxyLocal,
+            String chatDefault,
+            String chatFriends,
+            String chatParty,
+            String chatChannel,
+            String settingRequests,
+            String settingNotify,
+            String settingParty,
+            String visibilityPublic,
+            String visibilityPrivate,
+            String visibilityPassword,
+            String partyOpenTag,
+            String mutedTag,
+            String onlineSymbol,
+            String offlineSymbol
+    ) {}
+
+    public record Roles(
+            PartyRoles party,
+            ChannelRoles channel
+    ) {}
+
+    public record PartyRoles(
+            String leader,
+            String moderator,
+            String member
+    ) {}
+
+    public record ChannelRoles(
+            String owner,
+            String moderator,
+            String member
+    ) {}
 
     public record FriendMessages(
             String requestSent,
@@ -30,19 +75,21 @@ public record SocialLocalization(
             String maxReached,
             String selfError,
             String listHeader,
-            String listEntryOnline,
-            String listEntryOffline,
+            String listLineOnline,
+            String listLineOffline,
+            String listFooter,
             String listEmpty,
             String requestsEmpty,
-            String requestsIncomingHeader,
-            String requestsIncomingEntry,
-            String requestsOutgoingHeader,
+            String requestsHeader,
+            String requestsLineIncoming,
+            String requestsLineOutgoing,
+            String requestsFooter,
             String joinNotify,
-            String quitNotify,
-            String chatFormat
+            String quitNotify
     ) {}
 
     public record PartyMessages(
+            String defaultName,
             String created,
             String invited,
             String inviteReceived,
@@ -56,11 +103,12 @@ public record SocialLocalization(
             String targetInParty,
             String partyFull,
             String inviteNotFound,
+            String invitesDisabled,
             String listHeader,
-            String listEntry,
-            String listEntryLeaderPromote,
-            String listEntryLeaderDemote,
-            String chatFormat,
+            String listLine,
+            String listLineLeaderPromote,
+            String listLineLeaderDemote,
+            String listFooter,
             String opened,
             String closed,
             String notOpen,
@@ -85,11 +133,11 @@ public record SocialLocalization(
             String ownerCannotLeave,
             String limitReached,
             String listHeader,
-            String listEntryJoin,
-            String listEntryPassword,
-            String listEntryJoined,
+            String listLineJoin,
+            String listLinePassword,
+            String listLineJoined,
+            String listFooter,
             String listEmpty,
-            String chatFormat,
             String invited,
             String inviteReceived,
             String kicked,
