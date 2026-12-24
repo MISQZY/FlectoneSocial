@@ -6,19 +6,23 @@
 </div>
 
 <div align="center">
-  <img src="https://flectone.net/assets/badges/bukkit.webp" alt="bukkit">
-  <img src="https://flectone.net/assets/badges/spigot.webp" alt="spigot">
-  <img src="https://flectone.net/assets/badges/paper.webp" alt="paper">
-  <img src="https://flectone.net/assets/badges/purpur.webp" alt="purpur">
-  <img src="https://flectone.net/assets/badges/folia.webp" alt="folia">
-  <img src="https://flectone.net/assets/badges/fabric.webp" alt="fabric">
-  <img src="https://flectone.net/assets/badges/neoforge.webp" alt="neoforge">
-  <img src="https://flectone.net/assets/badges/sponge.webp" alt="sponge">
-  <img src="https://flectone.net/assets/badges/hytale.webp" alt="hytale">
-  <img src="https://flectone.net/assets/badges/bungeecord.webp" alt="bungeecord">
-  <img src="https://flectone.net/assets/badges/velocity.webp" alt="velocity">
+  <img src="assets/logo.png" alt="Логотип FlectoneSocial" width="160">
 
   <h1>FlectoneSocial – Друзья, группы и пользовательские каналы для FlectonePulse!</h1>
+
+  <p>
+    <img src="https://flectone.net/assets/badges/bukkit.webp" alt="bukkit">
+    <img src="https://flectone.net/assets/badges/spigot.webp" alt="spigot">
+    <img src="https://flectone.net/assets/badges/paper.webp" alt="paper">
+    <img src="https://flectone.net/assets/badges/purpur.webp" alt="purpur">
+    <img src="https://flectone.net/assets/badges/folia.webp" alt="folia">
+    <img src="https://flectone.net/assets/badges/fabric.webp" alt="fabric">
+    <img src="https://flectone.net/assets/badges/neoforge.webp" alt="neoforge">
+    <img src="https://flectone.net/assets/badges/sponge.webp" alt="sponge">
+    <img src="https://flectone.net/assets/badges/hytale.webp" alt="hytale">
+    <img src="https://flectone.net/assets/badges/bungeecord.webp" alt="bungeecord">
+    <img src="https://flectone.net/assets/badges/velocity.webp" alt="velocity">
+  </p>
 
   <p>
     Нативный аддон для <strong>FlectonePulse 1.16.0+</strong>, добавляющий динамические социальные группы,
@@ -54,7 +58,7 @@
 ## 📦 Какую сборку выбрать? (`Addon` vs `Bukkit`)
 
 > [!IMPORTANT]
-> **Устанавливайте только ОДИН из двух JAR-файлов — нельзя ставить оба одновременно!** Обе сборки содержат одинаковое ядро и регистрируют аддон `flectonesocial` в FlectonePulse.
+> **Устанавливайте только ОДИН из двух JAR-файлов — нельзя ставить оба одновременно!** Обе сборки содержат одинаковое ядро и регистрируют аддон `flectonesocial` в FlectonePulse. Если случайно установлены обе сборки, Bukkit-плагин обнаружит уже зарегистрированный аддон и безопасно отключится с предупреждением в консоли.
 
 | Параметр | `FlectoneSocial-Addon-<ver>.jar` | `FlectoneSocial-Bukkit-<ver>.jar` |
 |---|:---:|:---:|
@@ -84,7 +88,7 @@
 
 ## 📁 Конфигурация и хранилище
 
-FlectoneSocial интегрируется в штатную структуру файлов FlectonePulse без дублирования настроек:
+FlectoneSocial интегрируется в штатную структуру файлов FlectonePulse (с автогенерируемыми YAML-комментариями и нативным логированием через `FLogger`) без дублирования настроек:
 
 | Файл и секция | Назначение |
 |---|---|
@@ -140,6 +144,7 @@ FlectoneSocial интегрируется в штатную структуру �
 | `/channel kick <имя> <игрок>` / `mute <имя> <игрок>` | Исключить или замутить/размутить участника внутри канала |
 | `/channel promote` / `demote` / `transfer` | Управление модераторами и передача владения каналом |
 | `/channel visibility <имя>` / `password <имя> [пароль]` | Переключить публичность или изменить/снять пароль |
+| `/channel delete <имя>` | Удалить канал (владелец или `flectonesocial.admin`) |
 | `/channel chat <имя> [текст]` / `#<имя> <текст>` / `/chatsetting` | Написать в канал или переключить штатный чат `channel` |
 
 ### 🛠️ Администрирование (`/flectonesocial`, `/fsocial`)
@@ -178,6 +183,20 @@ FlectoneSocial интегрируется в штатную структуру �
   * `<same_party>` — подставляет настроенный `in_party` (например `"<fcolor:2>"` или `"<fcolor:2>[Группа] "`), если отправитель и получатель в одной группе
   * `<same_friend>` — подставляет настроенный `is_friend`, если игроки являются друзьями
 
+```yaml
+# FlectonePulse/message.yml → addons.flectonesocial.placeholders
+placeholders:
+  same_party:
+    enable: true
+    include_self: false
+    in_party: "<fcolor:2>[Группа] "
+    not_in_party: ""
+  same_friend:
+    enable: true
+    is_friend: "<fcolor:1>★ "
+    not_friend: ""
+```
+
 ### PlaceholderAPI (Bukkit-сборка)
 * Обычные плейсхолдеры:
   * `%flectonesocial_friends_count%` / `%flectonesocial_friends_online%`
@@ -197,6 +216,7 @@ FlectoneSocial интегрируется в штатную структуру �
 
 ```text
 FlectoneSocial/
+├── assets/            # Логотип и графические ассеты аддона (assets/logo.png)
 ├── core/              # Чистая Java 21 библиотека: домены, сервисы, SQL (H2/MySQL/MariaDB), SyncMessageCodec, SocialCore DI
 ├── pulse-addon/       # Standalone-аддон FlectonePulse 1.16.0 (@Addon, AddonInitializer, PulseChatRegistrar, Cloud-команды, слушатели)
 └── minecraft/bukkit/  # Bukkit/Paper/Folia-обёртка (EarlyInitListener, LifecycleHook, PlaceholderAPI, LuckPerms resolver, Bukkit API/Events)

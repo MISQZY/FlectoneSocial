@@ -6,19 +6,23 @@
 </div>
 
 <div align="center">
-  <img src="https://flectone.net/assets/badges/bukkit.webp" alt="bukkit">
-  <img src="https://flectone.net/assets/badges/spigot.webp" alt="spigot">
-  <img src="https://flectone.net/assets/badges/paper.webp" alt="paper">
-  <img src="https://flectone.net/assets/badges/purpur.webp" alt="purpur">
-  <img src="https://flectone.net/assets/badges/folia.webp" alt="folia">
-  <img src="https://flectone.net/assets/badges/fabric.webp" alt="fabric">
-  <img src="https://flectone.net/assets/badges/neoforge.webp" alt="neoforge">
-  <img src="https://flectone.net/assets/badges/sponge.webp" alt="sponge">
-  <img src="https://flectone.net/assets/badges/hytale.webp" alt="hytale">
-  <img src="https://flectone.net/assets/badges/bungeecord.webp" alt="bungeecord">
-  <img src="https://flectone.net/assets/badges/velocity.webp" alt="velocity">
+  <img src="assets/logo.png" alt="FlectoneSocial Logo" width="160">
 
-  <h1>FlectoneSocial – Friends, Parties & Custom Channels for FlectonePulse!</h1>
+  <h1>FlectoneSocial – Friends, Parties &amp; Custom Channels for FlectonePulse!</h1>
+
+  <p>
+    <img src="https://flectone.net/assets/badges/bukkit.webp" alt="bukkit">
+    <img src="https://flectone.net/assets/badges/spigot.webp" alt="spigot">
+    <img src="https://flectone.net/assets/badges/paper.webp" alt="paper">
+    <img src="https://flectone.net/assets/badges/purpur.webp" alt="purpur">
+    <img src="https://flectone.net/assets/badges/folia.webp" alt="folia">
+    <img src="https://flectone.net/assets/badges/fabric.webp" alt="fabric">
+    <img src="https://flectone.net/assets/badges/neoforge.webp" alt="neoforge">
+    <img src="https://flectone.net/assets/badges/sponge.webp" alt="sponge">
+    <img src="https://flectone.net/assets/badges/hytale.webp" alt="hytale">
+    <img src="https://flectone.net/assets/badges/bungeecord.webp" alt="bungeecord">
+    <img src="https://flectone.net/assets/badges/velocity.webp" alt="velocity">
+  </p>
 
   <p>
     Native <strong>FlectonePulse 1.16.0+</strong> addon providing dynamic social groups,
@@ -54,7 +58,7 @@ Social chats (`party`, `friends`, `channel`) are registered **directly into Flec
 ## 📦 Which build should I download? (`Addon` vs `Bukkit`)
 
 > [!IMPORTANT]
-> **Install only ONE of the two JARs — never both on the same server.** Both bundles contain the same core logic and register the `flectonesocial` addon into FlectonePulse.
+> **Install only ONE of the two JARs — never both on the same server.** Both bundles contain the same core logic and register the `flectonesocial` addon into FlectonePulse. If both are accidentally present, the Bukkit plugin detects the already-registered addon and disables itself safely with a warning.
 
 | Comparison | `FlectoneSocial-Addon-<ver>.jar` | `FlectoneSocial-Bukkit-<ver>.jar` |
 |---|:---:|:---:|
@@ -84,7 +88,7 @@ Social chats (`party`, `friends`, `channel`) are registered **directly into Flec
 
 ## 📁 Configuration &amp; Storage
 
-FlectoneSocial integrates cleanly into FlectonePulse's native files without duplicating settings:
+FlectoneSocial integrates cleanly into FlectonePulse's native files (with auto-generated YAML comments and native `FLogger` output) without duplicating settings:
 
 | File &amp; Section | Purpose |
 |---|---|
@@ -140,6 +144,7 @@ All commands use FlectonePulse's native `SingleMessageParser` / `MessageParser` 
 | `/channel kick <name> <player>` / `mute <name> <player>` | Kick or toggle mute for a member |
 | `/channel promote` / `demote` / `transfer` | Manage channel moderators and ownership |
 | `/channel visibility <name>` / `password <name> [pass]` | Toggle public/private visibility or update/remove password |
+| `/channel delete <name>` | Delete a channel (owner or `flectonesocial.admin`) |
 | `/channel chat <name> [msg]` / `#<name> <msg>` / `/chatsetting` | Send a channel message or toggle native `channel` chat |
 
 ### 🛠️ Admin (`/flectonesocial`, `/fsocial`)
@@ -178,6 +183,20 @@ Usable anywhere in FlectonePulse (chat format, TAB, sidebar, bubbles, nameplates
   * `<same_party>` — inserts configured `in_party` text/tag (e.g. `"<fcolor:2>"` or `"<fcolor:2>[Party] "`) when sender and viewer are in the same party
   * `<same_friend>` — inserts configured `is_friend` text/tag when sender and viewer are friends
 
+```yaml
+# FlectonePulse/message.yml → addons.flectonesocial.placeholders
+placeholders:
+  same_party:
+    enable: true
+    include_self: false
+    in_party: "<fcolor:2>[Party] "
+    not_in_party: ""
+  same_friend:
+    enable: true
+    is_friend: "<fcolor:1>★ "
+    not_friend: ""
+```
+
 ### PlaceholderAPI (Bukkit build)
 * Player placeholders:
   * `%flectonesocial_friends_count%` / `%flectonesocial_friends_online%`
@@ -197,6 +216,7 @@ Usable anywhere in FlectonePulse (chat format, TAB, sidebar, bubbles, nameplates
 
 ```text
 FlectoneSocial/
+├── assets/            # Addon logo and visual assets (assets/logo.png)
 ├── core/              # Pure Java 21 domain, services, SQL storage (H2/MySQL/MariaDB), SyncMessageCodec, SocialCore DI
 ├── pulse-addon/       # Standalone FlectonePulse 1.16.0 addon (@Addon, AddonInitializer, PulseChatRegistrar, Cloud commands, listeners)
 └── minecraft/bukkit/  # Bukkit/Paper/Folia wrapper (EarlyInitListener, LifecycleHook, PlaceholderAPI, LuckPerms resolver, Bukkit API/Events)
