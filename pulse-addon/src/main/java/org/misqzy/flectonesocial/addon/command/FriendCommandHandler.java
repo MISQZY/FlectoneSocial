@@ -173,9 +173,9 @@ final class FriendCommandHandler {
             List<FriendEntry> entries = new ArrayList<>(friendUuids.size());
             int onlineCount = 0;
             for (UUID id : friendUuids) {
-                FPlayer fp = support.fPlayerService.getFPlayer(id);
-                boolean isOnline = !fp.isUnknown() && fp.isOnline() && support.canSee(actor, fp);
-                String name = (!fp.isUnknown() && fp.name() != null) ? fp.name() : support.core.friends().resolveName(id);
+                FPlayer fp = support.resolveLivePlayer(id);
+                boolean isOnline = fp != null && !fp.isUnknown() && fp.isOnline() && support.canSee(actor, fp);
+                String name = (fp != null && !fp.isUnknown() && fp.name() != null) ? fp.name() : support.core.friends().resolveName(id);
                 if (isOnline) onlineCount++;
                 entries.add(new FriendEntry(id, name, isOnline));
             }

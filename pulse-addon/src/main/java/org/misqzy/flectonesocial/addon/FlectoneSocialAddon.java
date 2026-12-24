@@ -31,6 +31,7 @@ import net.flectone.pulse.platform.sender.MuteSender;
 import net.flectone.pulse.platform.sender.ProxySender;
 import net.flectone.pulse.scheduler.TaskScheduler;
 import net.flectone.pulse.service.FPlayerService;
+import net.flectone.pulse.service.PlayerSwitchService;
 import net.flectone.pulse.service.SocialService;
 import org.jspecify.annotations.NonNull;
 import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
@@ -225,6 +226,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         MuteSender muteSender = flectonePulse.get(MuteSender.class);
         SpyModule spyModule = tryGet(flectonePulse, SpyModule.class);
         ProxyRegistry proxyRegistry = flectonePulse.get(ProxyRegistry.class);
+        PlayerSwitchService playerSwitchService = tryGet(flectonePulse, PlayerSwitchService.class);
 
         if (proxyMessenger == null) {
             proxyMessenger = new PulseProxyMessenger(logger);
@@ -243,16 +245,23 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         }
         messageSender.attach(flectonePulse.get(MessageDispatcher.class), pipeline, chatModule);
 
+        java.util.function.Predicate<java.util.UUID> onlineCheck = uuid -> {
+            FPlayer fp = fPlayerService.getFPlayer(uuid);
+            if (fp != null && !fp.isUnknown() && fp.isOnline()) return true;
+            if (proxyRegistry != null && proxyRegistry.hasEnabledProxy()) {
+                FPlayer dbFp = fPlayerService.getFPlayerFromDatabase(uuid);
+                return dbFp != null && !dbFp.isUnknown() && dbFp.isOnline();
+            }
+            return false;
+        };
+
         if (core == null) {
             driverProvider = new LibbyDriverProvider(resolvedDataDir, logger);
             PlatformServerAdapter serverAdapter = flectonePulse.get(PlatformServerAdapter.class);
             PulseScheduler scheduler = new PulseScheduler(flectonePulse.get(TaskScheduler.class));
             pulsePlatform = new PulsePlatform(
                     resolvedDataDir, logger, scheduler, serverAdapter.getServerUUID(), driverProvider,
-                    uuid -> {
-                        FPlayer fp = fPlayerService.getFPlayer(uuid);
-                        return fp != null && !fp.isUnknown() && fp.isOnline();
-                    });
+                    onlineCheck);
 
             core = SocialCore.bootstrap(pulsePlatform, proxyMessenger, storageConfig, featureConfig);
             core.setEventListener(eventListener);
@@ -268,10 +277,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
             chatDispatcher.setEventListener(eventListener);
             core.setExternalSyncObserver(chatDispatcher::handleRemoteSync);
         } else {
-            pulsePlatform.setOnlineCheck(uuid -> {
-                FPlayer fp = fPlayerService.getFPlayer(uuid);
-                return fp != null && !fp.isUnknown() && fp.isOnline();
-            });
+            pulsePlatform.setOnlineCheck(onlineCheck);
             core.reload(storageConfig, featureConfig);
         }
 
@@ -284,7 +290,8 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         listeners.register(proxyMessenger);
         if (socialListener != null) socialListener.deactivate();
         socialListener = new PulseSocialListener(
-                core, chatDispatcher, fPlayerService, pulseSocialService, pipeline, () -> messageConfig.get());
+                core, chatDispatcher, fPlayerService, pulseSocialService,
+                playerSwitchService, proxyRegistry, pipeline, () -> messageConfig.get());
         listeners.register(socialListener);
 
         CommandRegistry commandRegistry = flectonePulse.get(CommandRegistry.class);

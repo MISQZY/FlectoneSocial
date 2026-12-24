@@ -74,14 +74,16 @@ final class PartyCommandHandler {
 
     private void handleCreate(FPlayer actor, String name) {
         if (actor.isConsole()) return;
-        String resolvedName = (name == null || name.isBlank()) ? support.defaultPartyName(actor) : name;
-        var res = support.core.parties().createParty(actor.uuid(), actor.name(), resolvedName);
-        switch (res.status()) {
-            case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.party().created(), Map.of("party", res.party().name()));
-            case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
-            case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
-            default -> {}
-        }
+        support.runAsync(() -> {
+            String resolvedName = (name == null || name.isBlank()) ? support.defaultPartyName(actor) : name;
+            var res = support.core.parties().createParty(actor.uuid(), actor.name(), resolvedName);
+            switch (res.status()) {
+                case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.party().created(), Map.of("party", res.party().name()));
+                case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                default -> {}
+            }
+        });
     }
 
     private void handleInvite(FPlayer actor, String targetName) {
@@ -127,20 +129,22 @@ final class PartyCommandHandler {
 
     private void handleOpen(FPlayer actor) {
         if (actor.isConsole()) return;
-        var res = support.core.parties().toggleOpen(actor.uuid());
-        switch (res.status()) {
-            case SUCCESS -> {
-                if (res.party().open()) {
-                    support.notifyParty(res.party(), loc -> loc.party().opened(), Map.of("leader", actor.name()));
-                } else {
-                    support.notifyParty(res.party(), loc -> loc.party().closed(), Map.of());
+        support.runAsync(() -> {
+            var res = support.core.parties().toggleOpen(actor.uuid());
+            switch (res.status()) {
+                case SUCCESS -> {
+                    if (res.party().open()) {
+                        support.notifyParty(res.party(), loc -> loc.party().opened(), Map.of("leader", actor.name()));
+                    } else {
+                        support.notifyParty(res.party(), loc -> loc.party().closed(), Map.of());
+                    }
                 }
+                case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+                case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                default -> {}
             }
-            case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
-            case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
-            case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
-            default -> {}
-        }
+        });
     }
 
     private void handleJoin(FPlayer actor, String leaderName) {
@@ -284,63 +288,65 @@ final class PartyCommandHandler {
 
     private void handleList(FPlayer actor, String root, int page) {
         if (actor.isConsole()) return;
-        Optional<Party> partyOpt = support.core.parties().getPartyOf(actor.uuid());
-        if (partyOpt.isEmpty()) {
-            support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
-            return;
-        }
-        Party p = partyOpt.get();
-        List<PartyMember> members = new ArrayList<>(p.memberList());
-        int perPage = support.commandConfig.get().safeParty().safePerPage();
-        int countPage = Math.max(1, (int) Math.ceil((double) members.size() / perPage));
-        if (page < 1 || page > countPage) {
-            support.sender.sendSystem(actor, SocialLocalization::nullPage, Map.of());
-            return;
-        }
-
-        SocialLocalization loc = support.sender.localization(actor);
-        int max = support.core.limitResolver().maxPartySize(p.leaderUuid(), support.core.featureConfig().maxPartySize());
-        String maxLabel = max <= 0 ? "∞" : String.valueOf(max);
-        String openTag = p.open() ? loc.labels().partyOpenTag() : "";
-
-        StringBuilder sb = new StringBuilder();
-        sb.append(PulseMessageSender.applyPlaceholders(
-                loc.party().listHeader(),
-                Map.of("party", p.name(), "size", String.valueOf(p.size()), "max", maxLabel),
-                Map.of("open_tag", openTag)
-        )).append("<br>");
-
-        boolean viewerIsLeader = p.isLeader(actor.uuid());
-        List<PartyMember> slice = members.subList((page - 1) * perPage, Math.min(members.size(), page * perPage));
-        TagResolver resolvers = TagResolver.empty();
-
-        for (int i = 0; i < slice.size(); i++) {
-            PartyMember member = slice.get(i);
-            FPlayer fp = support.fPlayerService.getFPlayer(member.uuid());
-            boolean isOnline = !fp.isUnknown() && fp.isOnline();
-            String statusSymbol = isOnline ? loc.labels().onlineSymbol() : loc.labels().offlineSymbol();
-            String roleText = SocialCommandSupport.formatPartyRole(loc, member.role());
-
-            String template;
-            if (viewerIsLeader && !member.uuid().equals(actor.uuid())) {
-                template = member.role() == PartyRole.MODERATOR
-                        ? loc.party().listLineLeaderDemote()
-                        : loc.party().listLineLeaderPromote();
-            } else {
-                template = loc.party().listLine();
+        support.runAsync(() -> {
+            Optional<Party> partyOpt = support.core.parties().getPartyOf(actor.uuid());
+            if (partyOpt.isEmpty()) {
+                support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+                return;
+            }
+            Party p = partyOpt.get();
+            List<PartyMember> members = new ArrayList<>(p.memberList());
+            int perPage = support.commandConfig.get().safeParty().safePerPage();
+            int countPage = Math.max(1, (int) Math.ceil((double) members.size() / perPage));
+            if (page < 1 || page > countPage) {
+                support.sender.sendSystem(actor, SocialLocalization::nullPage, Map.of());
+                return;
             }
 
-            String line = PulseMessageSender.applyPlaceholders(
-                    template,
-                    Map.of("name", member.name()),
-                    Map.of("status", statusSymbol, "role", roleText)
-            ).replace("<target", "<target_" + i);
-            sb.append(line).append("<br>");
-            resolvers = TagResolver.resolver(resolvers, support.targetTagFor(actor, i, member.uuid(), member.name()));
-        }
+            SocialLocalization loc = support.sender.localization(actor);
+            int max = support.core.limitResolver().maxPartySize(p.leaderUuid(), support.core.featureConfig().maxPartySize());
+            String maxLabel = max <= 0 ? "∞" : String.valueOf(max);
+            String openTag = p.open() ? loc.labels().partyOpenTag() : "";
 
-        sb.append(SocialCommandSupport.formatFooter(loc.party().listFooter(), "/" + root + " list", page, countPage));
-        support.sender.sendFormatted(actor, sb.toString(), resolvers);
+            StringBuilder sb = new StringBuilder();
+            sb.append(PulseMessageSender.applyPlaceholders(
+                    loc.party().listHeader(),
+                    Map.of("party", p.name(), "size", String.valueOf(p.size()), "max", maxLabel),
+                    Map.of("open_tag", openTag)
+            )).append("<br>");
+
+            boolean viewerIsLeader = p.isLeader(actor.uuid());
+            List<PartyMember> slice = members.subList((page - 1) * perPage, Math.min(members.size(), page * perPage));
+            TagResolver resolvers = TagResolver.empty();
+
+            for (int i = 0; i < slice.size(); i++) {
+                PartyMember member = slice.get(i);
+                FPlayer fp = support.resolveLivePlayer(member.uuid());
+                boolean isOnline = fp != null && !fp.isUnknown() && fp.isOnline();
+                String statusSymbol = isOnline ? loc.labels().onlineSymbol() : loc.labels().offlineSymbol();
+                String roleText = SocialCommandSupport.formatPartyRole(loc, member.role());
+
+                String template;
+                if (viewerIsLeader && !member.uuid().equals(actor.uuid())) {
+                    template = member.role() == PartyRole.MODERATOR
+                            ? loc.party().listLineLeaderDemote()
+                            : loc.party().listLineLeaderPromote();
+                } else {
+                    template = loc.party().listLine();
+                }
+
+                String line = PulseMessageSender.applyPlaceholders(
+                        template,
+                        Map.of("name", member.name()),
+                        Map.of("status", statusSymbol, "role", roleText)
+                ).replace("<target", "<target_" + i);
+                sb.append(line).append("<br>");
+                resolvers = TagResolver.resolver(resolvers, support.targetTagFor(actor, i, member.uuid(), member.name()));
+            }
+
+            sb.append(SocialCommandSupport.formatFooter(loc.party().listFooter(), "/" + root + " list", page, countPage));
+            support.sender.sendFormatted(actor, sb.toString(), resolvers);
+        });
     }
 
     private void handleChat(FPlayer actor, String message) {

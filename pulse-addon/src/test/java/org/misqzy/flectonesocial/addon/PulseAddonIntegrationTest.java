@@ -15,6 +15,8 @@ import net.flectone.pulse.model.event.message.MessageFormattingEvent;
 import net.flectone.pulse.model.event.message.MessagePrepareEvent;
 import net.flectone.pulse.model.event.message.ProxyMessageEvent;
 import net.flectone.pulse.model.event.message.context.MessageContext;
+import net.flectone.pulse.model.event.player.PlayerJoinEvent;
+import net.flectone.pulse.model.event.player.PlayerQuitEvent;
 import net.flectone.pulse.module.command.spy.SpyModule;
 import net.flectone.pulse.module.message.chat.model.Chat;
 import net.flectone.pulse.module.message.chat.model.ChatMessageContext;
@@ -22,6 +24,7 @@ import net.flectone.pulse.pipeline.MessagePipeline;
 import net.flectone.pulse.platform.registry.ProxyRegistry;
 import net.flectone.pulse.platform.sender.ProxySender;
 import net.flectone.pulse.service.FPlayerService;
+import net.flectone.pulse.service.PlayerSwitchService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,6 +58,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
@@ -270,6 +274,78 @@ class PulseAddonIntegrationTest {
                 .build();
         MessageFormattingEvent fmtRes = (MessageFormattingEvent) listener.onMessageFormatting(new MessageFormattingEvent(fmtCtx));
         assertEquals("<fcolor:2>[P] <display_name>: hi", fmtRes.context().message());
+    }
+
+    @Test
+    void proxyServerSwitchSuppressesFalseJoinAndQuitNotifications() {
+        UUID aliceId = UUID.randomUUID();
+        UUID bobId = UUID.randomUUID();
+        FPlayer alice = fakePlayer(aliceId, "Alice", true);
+        FPlayer bob = fakePlayer(bobId, "Bob", true);
+
+        core.friends().loadPlayer(aliceId, "Alice");
+        core.friends().loadPlayer(bobId, "Bob");
+        core.friends().sendRequest(aliceId, "Alice", bobId, "Bob");
+        core.friends().acceptRequest(bobId, "Bob", aliceId);
+
+        Map<UUID, FPlayer> playersMap = Map.of(aliceId, alice, bobId, bob);
+        FPlayerService players = proxy(FPlayerService.class, (m, args) -> {
+            if ("getFPlayer".equals(m.getName()) && args[0] instanceof UUID u) {
+                return playersMap.getOrDefault(u, FPlayer.UNKNOWN);
+            }
+            return FPlayer.UNKNOWN;
+        });
+
+        AtomicBoolean switching = new AtomicBoolean(true);
+        PlayerSwitchService switchService = proxy(PlayerSwitchService.class, (m, args) ->
+                "isSwitching".equals(m.getName()) ? switching.get() : null);
+        ProxyRegistry proxyRegistry = proxy(ProxyRegistry.class, (m, args) ->
+                "hasEnabledProxy".equals(m.getName()));
+
+        AtomicInteger dispatches = new AtomicInteger();
+        MessageDispatcher dispatcher = proxy(MessageDispatcher.class, (m, args) -> {
+            if ("dispatch".equals(m.getName())) dispatches.incrementAndGet();
+            return null;
+        });
+
+        SocialMessageConfig msgCfg = new SocialMessageConfig(true, null, null, null);
+        AddonConfig<SocialMessageConfig> msgAddonCfg = fakeAddonConfig(msgCfg);
+        AddonConfig<SocialCommandConfig> cmdAddonCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
+        @SuppressWarnings("unchecked")
+        AddonLocalization<SocialLocalization> loc = (AddonLocalization<SocialLocalization>) proxy(AddonLocalization.class, (m, args) -> null);
+
+        PulseMessageSender messageSender = new PulseMessageSender(msgAddonCfg, cmdAddonCfg, loc);
+        messageSender.attach(dispatcher, null, null);
+        SocialChatDispatcher chatDispatcher = new SocialChatDispatcher(core, messageSender);
+        chatDispatcher.attach(players, null, null, null);
+
+        PulseSocialListener listener = new PulseSocialListener(
+                core, chatDispatcher, players, null, switchService, proxyRegistry, null, () -> msgCfg);
+
+        // 1. Server switch quit (isSwitching=true) must NOT notify friends offline
+        listener.onPlayerQuit(new PlayerQuitEvent(alice));
+        assertEquals(0, dispatches.get());
+
+        // 2. Server switch join on target server must NOT notify friends online
+        listener.onPlayerJoin(new PlayerJoinEvent(alice));
+        assertEquals(0, dispatches.get());
+
+        // 3. PLAYER_CONNECTED with firstTime=false (server switch) must NOT notify
+        ProxyMessageEvent switchConnect = new ProxyMessageEvent(
+                false, false, true, "", ModuleName.PLAYER_CONNECTED, alice, UUID.randomUUID(), new byte[]{0});
+        listener.onProxyPlayerState(switchConnect);
+        assertEquals(0, dispatches.get());
+
+        // 4. PLAYER_CONNECTED with firstTime=true (initial proxy login) MUST notify Bob
+        ProxyMessageEvent initialConnect = new ProxyMessageEvent(
+                false, false, true, "", ModuleName.PLAYER_CONNECTED, alice, UUID.randomUUID(), new byte[]{1});
+        listener.onProxyPlayerState(initialConnect);
+        assertEquals(1, dispatches.get());
+
+        // 5. Real proxy disconnect (isSwitching=false) MUST notify Bob
+        switching.set(false);
+        listener.onPlayerQuit(new PlayerQuitEvent(alice));
+        assertEquals(2, dispatches.get());
     }
 
     private static FPlayer fakePlayer(UUID uuid, String name, boolean online) {

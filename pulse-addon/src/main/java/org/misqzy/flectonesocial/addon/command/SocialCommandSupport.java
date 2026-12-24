@@ -72,6 +72,17 @@ final class SocialCommandSupport {
         core.platform().scheduler().runAsync(task);
     }
 
+    /** Resolves a player's live online status across the proxy (falls back to DB if local cache is stale). */
+    FPlayer resolveLivePlayer(UUID uuid) {
+        FPlayer fp = fPlayerService.getFPlayer(uuid);
+        if (fp != null && !fp.isUnknown() && fp.isOnline()) return fp;
+        if (proxyRegistry != null && proxyRegistry.hasEnabledProxy()) {
+            FPlayer dbFp = fPlayerService.getFPlayerFromDatabase(uuid);
+            if (dbFp != null && !dbFp.isUnknown()) return dbFp;
+        }
+        return fp;
+    }
+
     boolean isPulseChatActive(FPlayer actor, String pulseChatName, boolean fallback) {
         if (pulseSocialService == null) return fallback;
         String current = pulseSocialService.getSetting(actor, SettingText.CHAT_NAME);

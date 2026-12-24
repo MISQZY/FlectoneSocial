@@ -12,14 +12,18 @@ import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.model.event.Event;
 import net.flectone.pulse.model.event.message.MessageFormattingEvent;
 import net.flectone.pulse.model.event.message.MessagePrepareEvent;
+import net.flectone.pulse.model.event.message.ProxyMessageEvent;
 import net.flectone.pulse.model.event.message.context.MessageContext;
 import net.flectone.pulse.model.event.message.context.StringMessageContext;
 import net.flectone.pulse.model.event.player.PlayerJoinEvent;
 import net.flectone.pulse.model.event.player.PlayerQuitEvent;
 import net.flectone.pulse.module.message.chat.model.ChatMessageContext;
 import net.flectone.pulse.pipeline.MessagePipeline;
+import net.flectone.pulse.platform.registry.ProxyRegistry;
 import net.flectone.pulse.service.FPlayerService;
+import net.flectone.pulse.service.PlayerSwitchService;
 import net.flectone.pulse.service.SocialService;
+import net.flectone.pulse.util.payload.ProxyPayload;
 import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
 import org.misqzy.flectonesocial.addon.bridge.SocialChatDispatcher;
 import org.misqzy.flectonesocial.addon.config.SocialMessageConfig;
@@ -30,6 +34,7 @@ import org.misqzy.flectonesocial.common.domain.Party;
 import org.misqzy.flectonesocial.common.domain.SocialSettings;
 import org.misqzy.flectonesocial.common.service.SocialChatRouter;
 
+import java.io.IOException;
 import java.util.Collection;
 import java.util.Optional;
 import java.util.Set;
@@ -55,6 +60,8 @@ public final class PulseSocialListener implements PulseListener {
     private final SocialChatDispatcher chatDispatcher;
     private final FPlayerService fPlayerService;
     private final SocialService pulseSocialService;
+    private final PlayerSwitchService playerSwitchService;
+    private final ProxyRegistry proxyRegistry;
     private final MessagePipeline pipeline;
     private final Supplier<SocialMessageConfig> messageConfigSupplier;
     private volatile boolean active = true;
@@ -63,10 +70,20 @@ public final class PulseSocialListener implements PulseListener {
                                FPlayerService fPlayerService, SocialService pulseSocialService,
                                MessagePipeline pipeline,
                                Supplier<SocialMessageConfig> messageConfigSupplier) {
+        this(core, chatDispatcher, fPlayerService, pulseSocialService, null, null, pipeline, messageConfigSupplier);
+    }
+
+    public PulseSocialListener(SocialCore core, SocialChatDispatcher chatDispatcher,
+                               FPlayerService fPlayerService, SocialService pulseSocialService,
+                               PlayerSwitchService playerSwitchService, ProxyRegistry proxyRegistry,
+                               MessagePipeline pipeline,
+                               Supplier<SocialMessageConfig> messageConfigSupplier) {
         this.core = core;
         this.chatDispatcher = chatDispatcher;
         this.fPlayerService = fPlayerService;
         this.pulseSocialService = pulseSocialService;
+        this.playerSwitchService = playerSwitchService;
+        this.proxyRegistry = proxyRegistry;
         this.pipeline = pipeline;
         this.messageConfigSupplier = messageConfigSupplier;
     }
@@ -81,9 +98,42 @@ public final class PulseSocialListener implements PulseListener {
         FPlayer player = event.player();
         if (player == null || player.isUnknown() || player.isConsole()) return event;
 
+        boolean networkProxy = isNetworkProxyActive();
         core.parties().onPlayerOnline(player.uuid());
         core.platform().scheduler().runAsync(() -> {
             core.friends().loadPlayer(player.uuid(), player.name());
+            core.parties().syncPlayerPartyFromStorage(player.uuid());
+            if (!networkProxy) {
+                chatDispatcher.notifyFriendsPresence(player, true, true);
+            }
+        });
+        return event;
+    }
+
+    /**
+     * In Velocity/BungeeCord proxy mode, FlectonePulse sends {@link ModuleName#PLAYER_CONNECTED}
+     * with {@code firstTime=true} ONLY on the player's initial network login (and {@code false}
+     * when switching between backend servers). Runs at {@link Event.Priority#LOW} without marking
+     * the event processed so FlectonePulse's own listeners still handle it.
+     */
+    @Pulse(priority = Event.Priority.LOW)
+    public Event onProxyPlayerState(ProxyMessageEvent event) {
+        if (!active || event.cancelled()) return event;
+        if (event.name() != ModuleName.PLAYER_CONNECTED || !event.sentByThisServer()) return event;
+        if (!isNetworkProxyActive()) return event;
+        if (!(event.sender() instanceof FPlayer player) || player.isUnknown() || player.isConsole()) return event;
+
+        boolean firstTime;
+        try (ProxyPayload payload = event.openPayload()) {
+            firstTime = payload.readBoolean();
+        } catch (IOException | RuntimeException e) {
+            return event;
+        }
+        if (!firstTime) return event;
+
+        core.platform().scheduler().runAsync(() -> {
+            core.friends().loadPlayer(player.uuid(), player.name());
+            core.parties().syncPlayerPartyFromStorage(player.uuid());
             chatDispatcher.notifyFriendsPresence(player, true, true);
         });
         return event;
@@ -96,12 +146,25 @@ public final class PulseSocialListener implements PulseListener {
         if (player == null || player.isUnknown() || player.isConsole()) return event;
 
         UUID uuid = player.uuid();
+        boolean switching = playerSwitchService != null && playerSwitchService.isSwitching(uuid);
+        if (switching) {
+            // Player is moving to another backend server on the same proxy:
+            // keep party active and suppress false offline friend notifications.
+            core.platform().scheduler().runAsync(() -> core.friends().unloadPlayer(uuid));
+            return event;
+        }
+
         core.parties().onPlayerOffline(uuid, core.platform()::isPlayerOnline);
         core.platform().scheduler().runAsync(() -> {
             chatDispatcher.notifyFriendsPresence(player, false, true);
             core.friends().unloadPlayer(uuid);
         });
         return event;
+    }
+
+    private boolean isNetworkProxyActive() {
+        return proxyRegistry != null
+                && proxyRegistry.hasEnabledProxy(p -> !p.getClass().getSimpleName().contains("Redis"));
     }
 
     @Pulse(priority = Event.Priority.LOW)
