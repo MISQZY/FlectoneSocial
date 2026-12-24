@@ -232,4 +232,20 @@ public abstract class AbstractRemoteSqlStorage extends BaseSqlStorage {
     protected String insertFriendshipIgnoreSql() {
         return "INSERT IGNORE INTO " + tables.friends() + " (player_a, player_b, created_at) VALUES (?, ?, ?)";
     }
+
+    @Override
+    protected String upsertPartySql() {
+        return "INSERT INTO " + tables.parties() +
+                " (id, name, leader_uuid, is_open, created_at) " +
+                "VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE " +
+                "name = VALUES(name), leader_uuid = VALUES(leader_uuid), is_open = VALUES(is_open)";
+    }
+
+    @Override
+    protected String upsertPartyMemberSql() {
+        return "INSERT INTO " + tables.partyMembers() +
+                " (party_id, player_uuid, player_name, role, joined_at) " +
+                "VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE " +
+                "player_name = VALUES(player_name), role = VALUES(role)";
+    }
 }

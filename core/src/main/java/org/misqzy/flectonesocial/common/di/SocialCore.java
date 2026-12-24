@@ -59,11 +59,12 @@ public final class SocialCore {
         this.state = new CoreState(storageConfig, featureConfig, initialStorage);
 
         this.friendService = new FriendService(platform, this.messenger, this::storage, this::featureConfig);
-        this.partyService = new PartyService(platform, this.messenger, this::featureConfig, this.friendService);
+        this.partyService = new PartyService(platform, this.messenger, this::storage, this::featureConfig, this.friendService);
         this.channelService = new ChannelService(platform, this.messenger, this::storage, this::featureConfig);
         this.chatRouter = new SocialChatRouter(this::featureConfig, this.friendService, this.channelService);
 
         this.channelService.loadAllFromStorage();
+        this.partyService.loadAllFromStorage();
         this.messenger.setIncomingHandler(this::handleIncomingSync);
 
         this.cleanupTask = platform.scheduler().runAsyncTimer(() -> {
@@ -128,6 +129,7 @@ public final class SocialCore {
                 if (needReconnect) {
                     friendService.clearCaches();
                     channelService.loadAllFromStorage();
+                    partyService.loadAllFromStorage();
                 }
             } catch (RuntimeException e) {
                 if (needReconnect && nextStorage != oldStorage) {

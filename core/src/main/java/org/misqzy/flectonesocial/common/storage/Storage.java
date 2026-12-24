@@ -4,6 +4,7 @@ import org.misqzy.flectonesocial.common.domain.ChannelMember;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 import org.misqzy.flectonesocial.common.domain.FriendRequest;
 import org.misqzy.flectonesocial.common.domain.Friendship;
+import org.misqzy.flectonesocial.common.domain.Party;
 import org.misqzy.flectonesocial.common.domain.SocialSettings;
 
 import java.util.List;
@@ -68,4 +69,14 @@ public interface Storage extends AutoCloseable {
     boolean saveChannelMember(UUID channelId, ChannelMember member);
 
     boolean deleteChannelMember(UUID channelId, UUID memberUuid);
+
+    // --- Active parties (persisted for seamless cross-server switches & empty-server sync) ---
+
+    List<Party> loadAllParties();
+
+    Optional<Party> loadPartyForPlayer(UUID playerUuid);
+
+    boolean saveParty(Party party);
+
+    boolean deleteParty(UUID partyId);
 }

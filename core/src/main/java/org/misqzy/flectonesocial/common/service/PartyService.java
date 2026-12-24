@@ -9,6 +9,7 @@ import org.misqzy.flectonesocial.common.event.SocialEventListener;
 import org.misqzy.flectonesocial.common.network.NetworkMessenger;
 import org.misqzy.flectonesocial.common.network.SyncMessage;
 import org.misqzy.flectonesocial.common.platform.Platform;
+import org.misqzy.flectonesocial.common.storage.Storage;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -53,8 +54,11 @@ public final class PartyService {
         }
     }
 
+    public static final int MAX_PARTY_NAME_LENGTH = 48;
+
     private final Platform platform;
     private final NetworkMessenger messenger;
+    private final Supplier<Storage> storageSupplier;
     private final Supplier<SocialFeatureConfig> configSupplier;
     private final FriendService friendService;
     private volatile LimitResolver limitResolver = LimitResolver.DEFAULT;
@@ -68,10 +72,70 @@ public final class PartyService {
 
     public PartyService(Platform platform, NetworkMessenger messenger,
                         Supplier<SocialFeatureConfig> configSupplier, FriendService friendService) {
+        this(platform, messenger, null, configSupplier, friendService);
+    }
+
+    public PartyService(Platform platform, NetworkMessenger messenger, Supplier<Storage> storageSupplier,
+                        Supplier<SocialFeatureConfig> configSupplier, FriendService friendService) {
         this.platform = platform;
         this.messenger = messenger;
+        this.storageSupplier = storageSupplier;
         this.configSupplier = configSupplier;
         this.friendService = friendService;
+    }
+
+    public void loadAllFromStorage() {
+        Storage storage = storageSupplier != null ? storageSupplier.get() : null;
+        if (storage == null) return;
+        List<Party> loaded = storage.loadAllParties();
+        synchronized (partyLock) {
+            partiesById.clear();
+            partyIdByPlayer.clear();
+            emptySinceByParty.clear();
+            for (Party p : loaded) {
+                partiesById.put(p.id(), p);
+                for (UUID memberUuid : p.members().keySet()) {
+                    partyIdByPlayer.put(memberUuid, p.id());
+                }
+            }
+        }
+    }
+
+    /**
+     * Synchronizes a joining/switching player's party from shared SQL storage so switching to
+     * a server that was empty (and missed Velocity plugin-message broadcasts) preserves the party.
+     */
+    public void syncPlayerPartyFromStorage(UUID playerUuid) {
+        if (playerUuid == null) return;
+        Storage storage = storageSupplier != null ? storageSupplier.get() : null;
+        if (storage == null) return;
+        Optional<Party> loadedOpt = storage.loadPartyForPlayer(playerUuid);
+        synchronized (partyLock) {
+            if (loadedOpt.isPresent()) {
+                Party incoming = loadedOpt.get();
+                Party old = partiesById.put(incoming.id(), incoming);
+                if (old != null) {
+                    for (UUID oldMember : old.members().keySet()) {
+                        if (!incoming.isMember(oldMember)) {
+                            partyIdByPlayer.remove(oldMember, incoming.id());
+                        }
+                    }
+                }
+                for (UUID member : incoming.members().keySet()) {
+                    partyIdByPlayer.put(member, incoming.id());
+                }
+                emptySinceByParty.remove(incoming.id());
+            } else {
+                UUID cachedPartyId = partyIdByPlayer.get(playerUuid);
+                if (cachedPartyId != null) {
+                    Party cached = partiesById.get(cachedPartyId);
+                    if (cached != null) {
+                        // Party was disbanded on another server while this server was empty
+                        removePartyLocked(cachedPartyId);
+                    }
+                }
+            }
+        }
     }
 
     public void setEventListener(SocialEventListener listener) {
@@ -127,7 +191,7 @@ public final class PartyService {
             }
             long now = System.currentTimeMillis();
             UUID partyId = UUID.randomUUID();
-            String name = (customName == null || customName.isBlank()) ? leaderName + "'s Party" : customName.trim();
+            String name = sanitizePartyName(customName, leaderName);
             Map<UUID, PartyMember> members = new LinkedHashMap<>();
             members.put(leaderUuid, new PartyMember(leaderUuid, leaderName, PartyRole.LEADER, now));
             created = new Party(partyId, name, leaderUuid, false, now, members);
@@ -171,9 +235,7 @@ public final class PartyService {
                 UUID partyId = UUID.randomUUID();
                 Map<UUID, PartyMember> members = new LinkedHashMap<>();
                 members.put(inviterUuid, new PartyMember(inviterUuid, inviterName, PartyRole.LEADER, now));
-                String resolvedName = (defaultPartyName == null || defaultPartyName.isBlank())
-                        ? inviterName + "'s Party"
-                        : defaultPartyName.trim();
+                String resolvedName = sanitizePartyName(defaultPartyName, inviterName);
                 party = new Party(partyId, resolvedName, inviterUuid, false, now, members);
                 partiesById.put(partyId, party);
                 partyIdByPlayer.put(inviterUuid, partyId);
@@ -564,14 +626,30 @@ public final class PartyService {
     }
 
     private void broadcastPartyUpdated(Party party) {
+        Storage storage = storageSupplier != null ? storageSupplier.get() : null;
+        if (storage != null) {
+            storage.saveParty(party);
+        }
         if (configSupplier.get().proxySyncEnabled() && messenger.isEnabled()) {
             messenger.send(new SyncMessage.PartyUpdated(platform.serverId(), party));
         }
     }
 
     private void broadcastPartyDisbanded(UUID partyId, UUID actorUuid) {
+        Storage storage = storageSupplier != null ? storageSupplier.get() : null;
+        if (storage != null) {
+            storage.deleteParty(partyId);
+        }
         if (configSupplier.get().proxySyncEnabled() && messenger.isEnabled()) {
             messenger.send(new SyncMessage.PartyDisbanded(platform.serverId(), partyId, actorUuid));
         }
+    }
+
+    private static String sanitizePartyName(String raw, String leaderName) {
+        String candidate = (raw == null || raw.isBlank()) ? leaderName + "'s Party" : raw.trim();
+        if (candidate.length() > MAX_PARTY_NAME_LENGTH) {
+            candidate = candidate.substring(0, MAX_PARTY_NAME_LENGTH).trim();
+        }
+        return candidate.isEmpty() ? leaderName + "'s Party" : candidate;
     }
 }

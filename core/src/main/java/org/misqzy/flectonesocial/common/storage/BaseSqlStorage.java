@@ -7,6 +7,9 @@ import org.misqzy.flectonesocial.common.domain.ChatMode;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 import org.misqzy.flectonesocial.common.domain.FriendRequest;
 import org.misqzy.flectonesocial.common.domain.Friendship;
+import org.misqzy.flectonesocial.common.domain.Party;
+import org.misqzy.flectonesocial.common.domain.PartyMember;
+import org.misqzy.flectonesocial.common.domain.PartyRole;
 import org.misqzy.flectonesocial.common.domain.SocialSettings;
 import org.misqzy.flectonesocial.common.log.PluginLog;
 
@@ -28,7 +31,7 @@ import java.util.logging.Logger;
  */
 public abstract class BaseSqlStorage implements Storage {
 
-    protected static final int SCHEMA_VERSION = 1;
+    protected static final int SCHEMA_VERSION = 2;
 
     protected final Logger logger;
     protected final String pluginVersion;
@@ -56,6 +59,10 @@ public abstract class BaseSqlStorage implements Storage {
     protected abstract String upsertChannelMemberSql();
 
     protected abstract String insertFriendshipIgnoreSql();
+
+    protected abstract String upsertPartySql();
+
+    protected abstract String upsertPartyMemberSql();
 
     protected Connection openConnection() throws SQLException {
         HikariDataSource ds = this.dataSource;
@@ -122,6 +129,23 @@ public abstract class BaseSqlStorage implements Storage {
                 "PRIMARY KEY (channel_id, player_uuid)" +
                 suffix);
 
+        executeUpdate(conn, "CREATE TABLE IF NOT EXISTS " + tables.parties() + " (" +
+                "id VARCHAR(36) PRIMARY KEY, " +
+                "name VARCHAR(64) NOT NULL, " +
+                "leader_uuid VARCHAR(36) NOT NULL, " +
+                "is_open BOOLEAN NOT NULL DEFAULT FALSE, " +
+                "created_at BIGINT NOT NULL" +
+                suffix);
+
+        executeUpdate(conn, "CREATE TABLE IF NOT EXISTS " + tables.partyMembers() + " (" +
+                "party_id VARCHAR(36) NOT NULL, " +
+                "player_uuid VARCHAR(36) NOT NULL, " +
+                "player_name VARCHAR(32) NOT NULL, " +
+                "role VARCHAR(16) NOT NULL DEFAULT 'MEMBER', " +
+                "joined_at BIGINT NOT NULL, " +
+                "PRIMARY KEY (party_id, player_uuid)" +
+                suffix);
+
         try (PreparedStatement stmt = conn.prepareStatement(
                 "SELECT version FROM " + tables.schemaVersion() + " WHERE id = 1");
              ResultSet rs = stmt.executeQuery()) {
@@ -155,6 +179,7 @@ public abstract class BaseSqlStorage implements Storage {
         createIndexIfMissing(conn, tables.friendRequests(), tables.prefix() + "idx_fr_target_expires", "target_uuid, expires_at");
         createIndexIfMissing(conn, tables.friendRequests(), tables.prefix() + "idx_fr_expires", "expires_at");
         createIndexIfMissing(conn, tables.settings(), tables.prefix() + "idx_settings_last_name", "last_name");
+        createIndexIfMissing(conn, tables.partyMembers(), tables.prefix() + "idx_party_members_player", "player_uuid");
     }
 
     protected abstract void createIndexIfMissing(Connection conn, String tableName, String indexName, String columns)
@@ -626,4 +651,193 @@ public abstract class BaseSqlStorage implements Storage {
             return false;
         }
     }
+
+    @Override
+    public List<Party> loadAllParties() {
+        Map<UUID, PartyRow> rows = new LinkedHashMap<>();
+        String partySql = "SELECT id, name, leader_uuid, is_open, created_at FROM " + tables.parties();
+        String memberSql = "SELECT party_id, player_uuid, player_name, role, joined_at FROM " + tables.partyMembers()
+                + " ORDER BY joined_at ASC";
+        try (Connection conn = openConnection()) {
+            try (PreparedStatement stmt = conn.prepareStatement(partySql);
+                 ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    UUID id = UUID.fromString(rs.getString(1));
+                    rows.put(id, new PartyRow(
+                            id,
+                            rs.getString(2),
+                            UUID.fromString(rs.getString(3)),
+                            rs.getBoolean(4),
+                            rs.getLong(5),
+                            new LinkedHashMap<>()
+                    ));
+                }
+            }
+            if (!rows.isEmpty()) {
+                try (PreparedStatement stmt = conn.prepareStatement(memberSql);
+                     ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        UUID partyId = UUID.fromString(rs.getString(1));
+                        PartyRow row = rows.get(partyId);
+                        if (row == null) continue;
+                        UUID playerUuid = UUID.fromString(rs.getString(2));
+                        row.members.put(playerUuid, new PartyMember(
+                                playerUuid,
+                                rs.getString(3),
+                                parsePartyRole(rs.getString(4)),
+                                rs.getLong(5)
+                        ));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "loadAllParties", e);
+        }
+        List<Party> result = new ArrayList<>(rows.size());
+        for (PartyRow row : rows.values()) {
+            if (!row.members.isEmpty()) {
+                result.add(new Party(row.id, row.name, row.leaderUuid, row.open, row.createdAt, row.members));
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public Optional<Party> loadPartyForPlayer(UUID playerUuid) {
+        String lookupSql = "SELECT party_id FROM " + tables.partyMembers() + " WHERE player_uuid = ? LIMIT 1";
+        String partySql = "SELECT id, name, leader_uuid, is_open, created_at FROM " + tables.parties() + " WHERE id = ?";
+        String memberSql = "SELECT player_uuid, player_name, role, joined_at FROM " + tables.partyMembers()
+                + " WHERE party_id = ? ORDER BY joined_at ASC";
+        try (Connection conn = openConnection()) {
+            UUID partyId;
+            try (PreparedStatement stmt = conn.prepareStatement(lookupSql)) {
+                stmt.setString(1, playerUuid.toString());
+                try (ResultSet rs = stmt.executeQuery()) {
+                    if (!rs.next()) return Optional.empty();
+                    partyId = UUID.fromString(rs.getString(1));
+                }
+            }
+            String name;
+            UUID leaderUuid;
+            boolean open;
+            long createdAt;
+            try (PreparedStatement stmt = conn.prepareStatement(partySql)) {
+                stmt.setString(1, partyId.toString());
+                try (ResultSet rs = stmt.executeQuery()) {
+                    if (!rs.next()) return Optional.empty();
+                    name = rs.getString(2);
+                    leaderUuid = UUID.fromString(rs.getString(3));
+                    open = rs.getBoolean(4);
+                    createdAt = rs.getLong(5);
+                }
+            }
+            Map<UUID, PartyMember> members = new LinkedHashMap<>();
+            try (PreparedStatement stmt = conn.prepareStatement(memberSql)) {
+                stmt.setString(1, partyId.toString());
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        UUID memberUuid = UUID.fromString(rs.getString(1));
+                        members.put(memberUuid, new PartyMember(
+                                memberUuid,
+                                rs.getString(2),
+                                parsePartyRole(rs.getString(3)),
+                                rs.getLong(4)
+                        ));
+                    }
+                }
+            }
+            if (members.isEmpty()) return Optional.empty();
+            return Optional.of(new Party(partyId, name, leaderUuid, open, createdAt, members));
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "loadPartyForPlayer", e);
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public boolean saveParty(Party party) {
+        String clearMembers = "DELETE FROM " + tables.partyMembers() + " WHERE party_id = ?";
+        try (Connection conn = openConnection()) {
+            boolean prev = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement stmt = conn.prepareStatement(upsertPartySql())) {
+                    stmt.setString(1, party.id().toString());
+                    stmt.setString(2, party.name());
+                    stmt.setString(3, party.leaderUuid().toString());
+                    stmt.setBoolean(4, party.open());
+                    stmt.setLong(5, party.createdAtMillis());
+                    stmt.executeUpdate();
+                }
+                try (PreparedStatement stmt = conn.prepareStatement(clearMembers)) {
+                    stmt.setString(1, party.id().toString());
+                    stmt.executeUpdate();
+                }
+                try (PreparedStatement stmt = conn.prepareStatement(upsertPartyMemberSql())) {
+                    for (PartyMember member : party.members().values()) {
+                        stmt.setString(1, party.id().toString());
+                        stmt.setString(2, member.uuid().toString());
+                        stmt.setString(3, member.name());
+                        stmt.setString(4, member.role().name());
+                        stmt.setLong(5, member.joinedAtMillis());
+                        stmt.addBatch();
+                    }
+                    stmt.executeBatch();
+                }
+                conn.commit();
+                return true;
+            } catch (SQLException e) {
+                conn.rollback();
+                throw e;
+            } finally {
+                conn.setAutoCommit(prev);
+            }
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "saveParty", e);
+            return false;
+        }
+    }
+
+    @Override
+    public boolean deleteParty(UUID partyId) {
+        String deleteMembers = "DELETE FROM " + tables.partyMembers() + " WHERE party_id = ?";
+        String deleteParty = "DELETE FROM " + tables.parties() + " WHERE id = ?";
+        try (Connection conn = openConnection()) {
+            boolean prev = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement m = conn.prepareStatement(deleteMembers)) {
+                    m.setString(1, partyId.toString());
+                    m.executeUpdate();
+                }
+                int removed;
+                try (PreparedStatement p = conn.prepareStatement(deleteParty)) {
+                    p.setString(1, partyId.toString());
+                    removed = p.executeUpdate();
+                }
+                conn.commit();
+                return removed > 0;
+            } catch (SQLException e) {
+                conn.rollback();
+                throw e;
+            } finally {
+                conn.setAutoCommit(prev);
+            }
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "deleteParty", e);
+            return false;
+        }
+    }
+
+    private static PartyRole parsePartyRole(String raw) {
+        if (raw == null) return PartyRole.MEMBER;
+        try {
+            return PartyRole.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return PartyRole.MEMBER;
+        }
+    }
+
+    private record PartyRow(UUID id, String name, UUID leaderUuid, boolean open, long createdAt,
+                            Map<UUID, PartyMember> members) {}
 }

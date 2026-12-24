@@ -10,6 +10,9 @@ import org.misqzy.flectonesocial.common.domain.ChatMode;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 import org.misqzy.flectonesocial.common.domain.FriendRequest;
 import org.misqzy.flectonesocial.common.domain.Friendship;
+import org.misqzy.flectonesocial.common.domain.Party;
+import org.misqzy.flectonesocial.common.domain.PartyMember;
+import org.misqzy.flectonesocial.common.domain.PartyRole;
 import org.misqzy.flectonesocial.common.domain.SocialSettings;
 
 import java.nio.file.Path;
@@ -105,5 +108,41 @@ class H2StorageTest {
 
         assertTrue(storage.deleteChannel(channelId));
         assertTrue(storage.loadChannelByName("builders").isEmpty());
+    }
+
+    @Test
+    void partiesPersistCyrillicNamesAndMemberUpdates() {
+        UUID leader = UUID.randomUUID();
+        UUID member = UUID.randomUUID();
+        UUID partyId = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+
+        Party party = new Party(
+                partyId, "Отряд Уток", leader, true, now,
+                Map.of(
+                        leader, new PartyMember(leader, "Alice", PartyRole.LEADER, now),
+                        member, new PartyMember(member, "Bob", PartyRole.MODERATOR, now + 10)
+                )
+        );
+        assertTrue(storage.saveParty(party));
+
+        List<Party> all = storage.loadAllParties();
+        assertEquals(1, all.size());
+        assertEquals("Отряд Уток", all.getFirst().name());
+        assertTrue(all.getFirst().open());
+        assertEquals(2, all.getFirst().size());
+
+        Optional<Party> byMember = storage.loadPartyForPlayer(member);
+        assertTrue(byMember.isPresent());
+        assertEquals(PartyRole.MODERATOR, byMember.get().member(member).orElseThrow().role());
+
+        // Removing member updates party_members cleanly
+        Party shrunk = party.withoutMember(member);
+        assertTrue(storage.saveParty(shrunk));
+        assertTrue(storage.loadPartyForPlayer(member).isEmpty());
+        assertEquals(1, storage.loadPartyForPlayer(leader).orElseThrow().size());
+
+        assertTrue(storage.deleteParty(partyId));
+        assertTrue(storage.loadAllParties().isEmpty());
     }
 }

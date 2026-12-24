@@ -26,4 +26,6 @@ public final class TableNames {
     public String friendRequests() { return prefix + "friend_requests"; }
     public String channels() { return prefix + "channels"; }
     public String channelMembers() { return prefix + "channel_members"; }
+    public String parties() { return prefix + "parties"; }
+    public String partyMembers() { return prefix + "party_members"; }
 }

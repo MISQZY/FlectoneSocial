@@ -108,4 +108,18 @@ public final class H2Storage extends BaseSqlStorage {
     protected String insertFriendshipIgnoreSql() {
         return "INSERT IGNORE INTO " + tables.friends() + " (player_a, player_b, created_at) VALUES (?, ?, ?)";
     }
+
+    @Override
+    protected String upsertPartySql() {
+        return "MERGE INTO " + tables.parties() +
+                " (id, name, leader_uuid, is_open, created_at) " +
+                "KEY(id) VALUES (?, ?, ?, ?, ?)";
+    }
+
+    @Override
+    protected String upsertPartyMemberSql() {
+        return "MERGE INTO " + tables.partyMembers() +
+                " (party_id, player_uuid, player_name, role, joined_at) " +
+                "KEY(party_id, player_uuid) VALUES (?, ?, ?, ?, ?)";
+    }
 }
