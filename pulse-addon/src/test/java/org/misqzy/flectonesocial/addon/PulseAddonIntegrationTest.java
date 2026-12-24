@@ -225,7 +225,8 @@ class PulseAddonIntegrationTest {
                 ));
         AddonConfig<SocialMessageConfig> msgAddonCfg = fakeAddonConfig(msgCfg);
         AddonConfig<SocialCommandConfig> cmdAddonCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
-        AddonLocalization<SocialLocalization> loc = proxy(AddonLocalization.class, (m, args) -> null);
+        @SuppressWarnings("unchecked")
+        AddonLocalization<SocialLocalization> loc = (AddonLocalization<SocialLocalization>) proxy(AddonLocalization.class, (m, args) -> null);
 
         PulseMessageSender messageSender = new PulseMessageSender(msgAddonCfg, cmdAddonCfg, loc);
         messageSender.attach(dispatcher, pipeline, null);

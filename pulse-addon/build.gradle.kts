@@ -17,6 +17,7 @@ dependencies {
     api(project(":core"))
 
     compileOnly("net.flectone.pulse:api:${project.findProperty("flectonePulseVersion")}")
+    compileOnly("org.apiguardian:apiguardian-api:${project.findProperty("apiguardianVersion")}")
     annotationProcessor("net.flectone.pulse:api:${project.findProperty("flectonePulseVersion")}")
 
     implementation("org.slf4j:slf4j-nop:${project.findProperty("slf4jVersion")}")
