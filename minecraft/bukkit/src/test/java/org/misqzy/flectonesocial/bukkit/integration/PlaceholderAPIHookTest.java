@@ -134,4 +134,27 @@ class PlaceholderAPIHookTest {
         assertEquals("", disabledHook.resolveRelational(alice, bob, "same_party"));
         assertEquals("", disabledHook.resolveRelational(alice, bob, "same_friend"));
     }
+
+    @Test
+    void respectsVanishPerViewerInOnlineFriendsCount() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        UUID staffViewer = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+        core.friends().loadPlayer(staffViewer, "Staff");
+
+        core.friends().sendRequest(alice, "Alice", bob, "Bob");
+        core.friends().acceptRequest(bob, "Bob", alice);
+        core.friends().sendRequest(staffViewer, "Staff", bob, "Bob");
+        core.friends().acceptRequest(bob, "Bob", staffViewer);
+
+        // Bob is online & vanished -> only staffViewer can see Bob
+        var api = new FlectoneSocialAPIImpl(core, (viewer, friend) ->
+                friend.equals(bob) && viewer.equals(staffViewer));
+        var hook = new PlaceholderAPIHook(api);
+
+        assertEquals("0", hook.resolve(alice, "friends_online"));
+        assertEquals("1", hook.resolve(staffViewer, "friends_online"));
+    }
 }

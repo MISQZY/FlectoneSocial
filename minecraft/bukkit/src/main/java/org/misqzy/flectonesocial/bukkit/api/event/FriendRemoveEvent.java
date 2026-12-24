@@ -8,6 +8,7 @@ import java.util.UUID;
 
 /**
  * Fired when a friendship is removed.
+ * <p>May be called asynchronously; inspect {@link #isAsynchronous()} before calling thread-confined Bukkit APIs.</p>
  */
 public final class FriendRemoveEvent extends Event {
 

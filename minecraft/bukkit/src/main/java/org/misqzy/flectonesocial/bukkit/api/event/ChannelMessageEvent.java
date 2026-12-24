@@ -9,6 +9,7 @@ import java.util.UUID;
 
 /**
  * Fired when a player sends a message in a custom channel.
+ * <p>May be called asynchronously on the chat thread; inspect {@link #isAsynchronous()}.</p>
  */
 public final class ChannelMessageEvent extends Event {
 

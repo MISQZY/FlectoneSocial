@@ -7,6 +7,7 @@ import org.misqzy.flectonesocial.common.domain.Party;
 
 /**
  * Fired when a new party is created.
+ * <p>May be called either synchronously or asynchronously depending on caller context; inspect {@link #isAsynchronous()}.</p>
  */
 public final class PartyCreateEvent extends Event {
 

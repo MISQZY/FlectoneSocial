@@ -5,11 +5,15 @@ import net.flectone.pulse.FlectonePulse;
 import net.flectone.pulse.FlectonePulseAPI;
 import net.flectone.pulse.annotation.Pulse;
 import net.flectone.pulse.listener.PulseListener;
+import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.model.event.Event;
 import net.flectone.pulse.model.event.lifecycle.EnableEvent;
 import net.flectone.pulse.platform.registry.AddonRegistry;
 import net.flectone.pulse.platform.registry.ListenerRegistry;
+import net.flectone.pulse.service.FPlayerService;
+import net.flectone.pulse.service.SocialService;
 import org.bukkit.Bukkit;
+import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.misqzy.flectonesocial.addon.FlectoneSocialAddon;
@@ -24,6 +28,9 @@ import org.misqzy.flectonesocial.common.log.PluginLog;
 
 import java.lang.ref.WeakReference;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiPredicate;
 
 /**
  * Bukkit/Paper/Folia wrapper plugin for FlectoneSocial.
@@ -39,7 +46,9 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
     private FlectonePulseLifecycleHook lifecycleHook;
     private volatile FlectoneSocialAddon addon;
     private volatile boolean unloaded;
+    private final AtomicBoolean duplicateDisabling = new AtomicBoolean();
     private PlaceholderAPIHook placeholderHook;
+    private BukkitPermissionLimitResolver limitResolver;
 
     @Override
     public void onLoad() {
@@ -83,6 +92,7 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
 
     @Override
     public void detachFromPulse(boolean pulseStillRunning) {
+        unregisterLimitResolver();
         runSafe("unregistering PlaceholderAPI expansion", () -> {
             if (placeholderHook != null) {
                 placeholderHook.unregister();
@@ -113,10 +123,11 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         FlectoneSocialAddon current = this.addon;
         if (current != null) {
             if (current.core() != null) {
-                current.setLimitResolver(new BukkitPermissionLimitResolver(current.pulseLimitResolver()));
+                wireLimitResolver(current);
                 wireBukkitServices(current);
             } else {
                 // Addon was disabled via addons.flectonesocial.enable: false
+                unregisterLimitResolver();
                 runSafe("unregistering PlaceholderAPI expansion", () -> {
                     if (placeholderHook != null) {
                         placeholderHook.unregister();
@@ -129,10 +140,31 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         getLogger().info("FlectoneSocial refreshed after FlectonePulse reload.");
     }
 
+    private void wireLimitResolver(FlectoneSocialAddon current) {
+        unregisterLimitResolver();
+        BukkitPermissionLimitResolver resolver = new BukkitPermissionLimitResolver(current.pulseLimitResolver());
+        Bukkit.getPluginManager().registerEvents(resolver, this);
+        resolver.refreshAllOnline();
+        this.limitResolver = resolver;
+        current.setLimitResolver(resolver);
+    }
+
+    private void unregisterLimitResolver() {
+        BukkitPermissionLimitResolver current = this.limitResolver;
+        this.limitResolver = null;
+        if (current != null) {
+            runSafe("unregistering BukkitPermissionLimitResolver", () -> {
+                HandlerList.unregisterAll(current);
+                current.clear();
+            });
+        }
+    }
+
     private void wireBukkitServices(FlectoneSocialAddon current) {
         SocialCore core = current.core();
         if (core == null) return;
-        FlectoneSocialAPI api = new FlectoneSocialAPIImpl(core);
+        BiPredicate<UUID, UUID> visibleOnlineCheck = PulseAttachment.buildVisibleOnlineCheck(current, core);
+        FlectoneSocialAPI api = new FlectoneSocialAPIImpl(core, visibleOnlineCheck);
         Bukkit.getServicesManager().unregisterAll(this);
         Bukkit.getServicesManager().register(FlectoneSocialAPI.class, api, this, ServicePriority.Normal);
         syncPlaceholderRegistration(api);
@@ -149,6 +181,29 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         } else if (!papiEnabled && placeholderHook != null) {
             runSafe("unregistering PlaceholderAPI expansion", () -> placeholderHook.unregister());
             placeholderHook = null;
+        }
+    }
+
+    private void disableDueToDuplicateAddon() {
+        if (!duplicateDisabling.compareAndSet(false, true)) return;
+        getLogger().warning("FlectoneSocial is already loaded as a standalone addon in "
+                + "FlectonePulse/addons/. Remove either the standalone addon jar or the Bukkit plugin jar "
+                + "to avoid duplicate installation; disabling the Bukkit wrapper plugin.");
+        FlectonePulseLifecycleHook hook = this.lifecycleHook;
+        if (hook != null) {
+            hook.shutdown();
+        }
+        if (isEnabled()) {
+            Runnable disableTask = () -> {
+                if (isEnabled()) {
+                    Bukkit.getPluginManager().disablePlugin(this);
+                }
+            };
+            if (globalScheduler != null) {
+                globalScheduler.runGlobal(disableTask);
+            } else {
+                disableTask.run();
+            }
         }
     }
 
@@ -193,7 +248,7 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         }
 
         static FlectoneSocialAddon ensureRegistered(FlectoneSocialPlugin plugin) {
-            if (FlectonePulseAPI.isDisabling()) return null;
+            if (FlectonePulseAPI.isDisabling() || plugin.duplicateDisabling.get()) return null;
             FlectonePulse pulse = FlectonePulseAPI.getInstance();
             if (pulse == null || !pulse.isReady()) return null;
 
@@ -204,9 +259,7 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
                     plugin.addon = sameLoaderAddon;
                     return sameLoaderAddon;
                 }
-                plugin.getLogger().warning("FlectoneSocial is already loaded as a standalone addon in "
-                        + "FlectonePulse/addons/. Remove either the standalone addon jar or the Bukkit plugin jar "
-                        + "to avoid duplicate installation; skipping Bukkit wrapper registration.");
+                plugin.disableDueToDuplicateAddon();
                 return null;
             }
 
@@ -222,13 +275,38 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
             if (current == null) return false;
 
             if (current.core() != null) {
-                current.setLimitResolver(new BukkitPermissionLimitResolver(current.pulseLimitResolver()));
+                plugin.wireLimitResolver(current);
                 plugin.wireBukkitServices(current);
             }
 
             plugin.getLogger().info("FlectoneSocial Bukkit wrapper v" + BuildVersion.VERSION
                     + " attached to FlectonePulse.");
             return true;
+        }
+
+        static BiPredicate<UUID, UUID> buildVisibleOnlineCheck(FlectoneSocialAddon addon, SocialCore core) {
+            return (viewerUuid, friendUuid) -> {
+                FPlayerService players = addon.fPlayerService();
+                if (players == null) {
+                    return Bukkit.getPlayer(friendUuid) != null;
+                }
+                FPlayer friend = players.getFPlayer(friendUuid);
+                if (friend == null || friend.isUnknown() || !friend.isOnline()) {
+                    return false;
+                }
+                if (!core.featureConfig().respectVanish()) {
+                    return true;
+                }
+                SocialService pulseSocial = addon.pulseSocialService();
+                if (pulseSocial == null) {
+                    return true;
+                }
+                FPlayer viewer = viewerUuid != null ? players.getFPlayer(viewerUuid) : null;
+                if (viewer == null || viewer.isUnknown()) {
+                    return !pulseSocial.isVanished(friend);
+                }
+                return pulseSocial.canSeeVanished(friend, viewer);
+            };
         }
 
         static void unregisterSilently(FlectoneSocialAddon addon) {

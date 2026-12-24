@@ -1,11 +1,15 @@
 package org.misqzy.flectonesocial.bukkit;
 
 import org.bukkit.Bukkit;
+import org.misqzy.flectonesocial.bukkit.api.event.ChannelCreateEvent;
+import org.misqzy.flectonesocial.bukkit.api.event.ChannelDeleteEvent;
 import org.misqzy.flectonesocial.bukkit.api.event.ChannelMessageEvent;
 import org.misqzy.flectonesocial.bukkit.api.event.FriendAddEvent;
 import org.misqzy.flectonesocial.bukkit.api.event.FriendRemoveEvent;
 import org.misqzy.flectonesocial.bukkit.api.event.PartyCreateEvent;
 import org.misqzy.flectonesocial.bukkit.api.event.PartyDisbandEvent;
+import org.misqzy.flectonesocial.bukkit.api.event.PartyMemberJoinEvent;
+import org.misqzy.flectonesocial.bukkit.api.event.PartyMemberLeaveEvent;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 import org.misqzy.flectonesocial.common.domain.Friendship;
 import org.misqzy.flectonesocial.common.domain.Party;
@@ -14,7 +18,7 @@ import org.misqzy.flectonesocial.common.event.SocialEventListener;
 import java.util.UUID;
 
 /**
- * Bridges {@code core} domain callbacks into Bukkit's {@link org.bukkit.plugin.PluginManager}.
+ * Bridges all {@code core} domain callbacks into Bukkit's {@link org.bukkit.plugin.PluginManager}.
  */
 public final class BukkitSocialEventBridge implements SocialEventListener {
 
@@ -36,6 +40,26 @@ public final class BukkitSocialEventBridge implements SocialEventListener {
     @Override
     public void onPartyDisbanded(Party party, UUID actorUuid) {
         Bukkit.getPluginManager().callEvent(new PartyDisbandEvent(party, actorUuid));
+    }
+
+    @Override
+    public void onPartyMemberJoined(Party party, UUID memberUuid) {
+        Bukkit.getPluginManager().callEvent(new PartyMemberJoinEvent(party, memberUuid));
+    }
+
+    @Override
+    public void onPartyMemberLeft(Party party, UUID memberUuid, boolean kicked) {
+        Bukkit.getPluginManager().callEvent(new PartyMemberLeaveEvent(party, memberUuid, kicked));
+    }
+
+    @Override
+    public void onChannelCreated(CustomChannel channel) {
+        Bukkit.getPluginManager().callEvent(new ChannelCreateEvent(channel));
+    }
+
+    @Override
+    public void onChannelDeleted(CustomChannel channel, UUID actorUuid) {
+        Bukkit.getPluginManager().callEvent(new ChannelDeleteEvent(channel, actorUuid));
     }
 
     @Override

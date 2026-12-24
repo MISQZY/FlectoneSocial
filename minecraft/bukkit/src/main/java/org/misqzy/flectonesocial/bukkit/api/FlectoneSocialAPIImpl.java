@@ -5,45 +5,58 @@ import org.misqzy.flectonesocial.common.di.SocialCore;
 import org.misqzy.flectonesocial.common.domain.ChatMode;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 import org.misqzy.flectonesocial.common.domain.Party;
+import org.misqzy.flectonesocial.common.domain.SocialSettings;
 
 import java.util.Collection;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /**
  * Default {@link FlectoneSocialAPI} implementation backed by {@link SocialCore}.
+ *
+ * <p>Reads strictly from in-memory caches so callers on the main server thread
+ * (such as PlaceholderAPI expansions, scoreboards, and TAB plugins) never block on SQL I/O.</p>
  */
 public final class FlectoneSocialAPIImpl implements FlectoneSocialAPI {
 
     private final SocialCore core;
-    private final Predicate<UUID> onlineCheck;
+    private final BiPredicate<UUID, UUID> visibleOnlineCheck;
 
     public FlectoneSocialAPIImpl(SocialCore core) {
-        this(core, uuid -> Bukkit.getPlayer(uuid) != null);
+        this(core, (viewer, friend) -> Bukkit.getPlayer(friend) != null);
     }
 
     public FlectoneSocialAPIImpl(SocialCore core, Predicate<UUID> onlineCheck) {
+        this(core, (viewer, friend) -> onlineCheck.test(friend));
+    }
+
+    /**
+     * @param visibleOnlineCheck {@code (viewerUuid, friendUuid) -> true} if {@code friendUuid}
+     *                           is online and visible (vanish-aware) to {@code viewerUuid}
+     */
+    public FlectoneSocialAPIImpl(SocialCore core, BiPredicate<UUID, UUID> visibleOnlineCheck) {
         this.core = core;
-        this.onlineCheck = onlineCheck;
+        this.visibleOnlineCheck = visibleOnlineCheck;
     }
 
     @Override
     public boolean areFriends(UUID first, UUID second) {
-        return core.friends().areFriends(first, second);
+        return core.friends().areFriendsCached(first, second);
     }
 
     @Override
     public Set<UUID> getFriends(UUID playerUuid) {
-        return core.friends().getFriendUuids(playerUuid);
+        return core.friends().getCachedFriendUuids(playerUuid);
     }
 
     @Override
     public int getOnlineFriendsCount(UUID playerUuid) {
         int online = 0;
-        for (UUID friendUuid : core.friends().getFriendUuids(playerUuid)) {
-            if (onlineCheck.test(friendUuid)) online++;
+        for (UUID friendUuid : core.friends().getCachedFriendUuids(playerUuid)) {
+            if (visibleOnlineCheck.test(playerUuid, friendUuid)) online++;
         }
         return online;
     }
@@ -55,9 +68,7 @@ public final class FlectoneSocialAPIImpl implements FlectoneSocialAPI {
 
     @Override
     public boolean areInSameParty(UUID first, UUID second) {
-        if (first == null || second == null) return false;
-        Optional<Party> firstParty = core.parties().getPartyOf(first);
-        return firstParty.isPresent() && firstParty.get().isMember(second);
+        return core.parties().areInSameParty(first, second);
     }
 
     @Override
@@ -72,11 +83,14 @@ public final class FlectoneSocialAPIImpl implements FlectoneSocialAPI {
 
     @Override
     public ChatMode getChatMode(UUID playerUuid) {
-        return core.friends().getSettings(playerUuid, "").chatMode();
+        return core.friends().getCachedSettings(playerUuid)
+                .map(SocialSettings::chatMode)
+                .orElse(ChatMode.DEFAULT);
     }
 
     @Override
     public Optional<String> getActiveChannelName(UUID playerUuid) {
-        return Optional.ofNullable(core.friends().getSettings(playerUuid, "").activeChannelName());
+        return core.friends().getCachedSettings(playerUuid)
+                .map(SocialSettings::activeChannelName);
     }
 }

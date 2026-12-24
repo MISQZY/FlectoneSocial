@@ -9,6 +9,7 @@ import java.util.UUID;
 
 /**
  * Fired when two players become friends.
+ * <p>May be called asynchronously; inspect {@link #isAsynchronous()} before calling thread-confined Bukkit APIs.</p>
  */
 public final class FriendAddEvent extends Event {
 

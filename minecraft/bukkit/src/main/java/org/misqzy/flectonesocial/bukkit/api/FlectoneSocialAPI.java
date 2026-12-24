@@ -11,6 +11,10 @@ import java.util.UUID;
 
 /**
  * Public Bukkit service API registered via {@code Bukkit.getServicesManager()}.
+ *
+ * <p>All read methods are strictly non-blocking and query in-memory caches so they are safe
+ * to invoke from the main server thread (e.g. PlaceholderAPI expansions, TAB, scoreboards).
+ * For offline players whose cache is not loaded, friend/settings lookups return empty/default values.</p>
  */
 public interface FlectoneSocialAPI {
 

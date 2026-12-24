@@ -9,6 +9,7 @@ import java.util.UUID;
 
 /**
  * Fired when a party is disbanded.
+ * <p>May be called either synchronously or asynchronously (e.g. automatic empty-party cleanup); inspect {@link #isAsynchronous()}.</p>
  */
 public final class PartyDisbandEvent extends Event {
 

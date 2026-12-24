@@ -21,7 +21,6 @@ import org.misqzy.flectonesocial.common.platform.ScheduledTask;
 
 import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BooleanSupplier;
 import java.util.logging.Logger;
 
 /**
@@ -204,6 +203,7 @@ public final class FlectonePulseLifecycleHook implements Listener {
                     pulseListenerRegistered.set(false);
                 }
             } catch (RuntimeException | LinkageError e) {
+                pulseListenerRegistered.set(false);
                 bridge.logger().warning("Could not register FlectonePulse lifecycle listener: " + PluginLog.describe(e));
             }
         }

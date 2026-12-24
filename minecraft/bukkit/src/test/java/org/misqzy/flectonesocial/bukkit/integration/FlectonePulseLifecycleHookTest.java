@@ -83,6 +83,22 @@ class FlectonePulseLifecycleHookTest {
         assertFalse(hook.isAttached());
     }
 
+    @Test
+    void retriesPulseListenerRegistrationAfterTransientFailure() {
+        FakeBridge bridge = new FakeBridge(true, true);
+        bridge.throwOnFirstRegister = true;
+        FakeCallbacks callbacks = new FakeCallbacks();
+        FlectonePulseLifecycleHook hook = new FlectonePulseLifecycleHook(bridge, callbacks);
+
+        hook.init();
+        assertTrue(hook.isAttached());
+        assertEquals(0, bridge.pulseListenerRegistrations.get());
+
+        // On subsequent reload/attach attempt, listener registration succeeds because flag was reset
+        hook.tryAttach();
+        assertEquals(1, bridge.pulseListenerRegistrations.get());
+    }
+
     private static final class FakeCallbacks implements FlectonePulseLifecycleHook.Callbacks {
         final AtomicInteger initCount = new AtomicInteger();
         final AtomicInteger attachCount = new AtomicInteger();
@@ -108,6 +124,7 @@ class FlectonePulseLifecycleHookTest {
         boolean pulseReady;
         boolean bukkitUnregistered;
         boolean timerCancelled;
+        boolean throwOnFirstRegister;
         Runnable timerTask;
         final AtomicInteger pulseListenerRegistrations = new AtomicInteger();
 
@@ -121,6 +138,10 @@ class FlectonePulseLifecycleHookTest {
         @Override public boolean isPulseReady() { return pulseReady; }
         @Override public boolean registerPulseListener(FlectonePulseLifecycleHook owner) {
             if (!pulseReady) return false;
+            if (throwOnFirstRegister) {
+                throwOnFirstRegister = false;
+                throw new IllegalStateException("transient register failure");
+            }
             pulseListenerRegistrations.incrementAndGet();
             return true;
         }
