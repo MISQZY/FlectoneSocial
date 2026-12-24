@@ -363,9 +363,9 @@ final class ChannelCommandHandler {
                         String safeName = PulseMessageSender.escapeMiniMessage(m.name());
                         String rolePart = m.role() == ChannelRole.MEMBER ? "" : " " + SocialCommandSupport.formatChannelRole(loc, m.role());
                         String mutedPart = m.muted() ? loc.labels().mutedTag() : "";
-                        return "<fcolor:2>" + safeName + "</fcolor:2>" + rolePart + mutedPart;
+                        return "<fcolor:2>" + safeName + rolePart + mutedPart;
                     })
-                    .collect(Collectors.joining("<fcolor:1>, </fcolor:1>"));
+                    .collect(Collectors.joining("<fcolor:1>, "));
 
             String rendered = PulseMessageSender.applyPlaceholders(
                     loc.channel().infoFormat(),
