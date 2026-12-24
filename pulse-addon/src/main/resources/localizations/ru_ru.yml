@@ -35,11 +35,11 @@ labels:
 roles:
   party:
     leader: "<color:#ffd500>★ Лидер</color>"
-    moderator: "<fcolor:2>◆ Модератор</fcolor:2>"
+    moderator: "<fcolor:2>◆ Модератор"
     member: "<color:#929493>Участник</color>"
   channel:
     owner: "<color:#ffd500>★ Владелец</color>"
-    moderator: "<fcolor:2>◆ Модератор</fcolor:2>"
+    moderator: "<fcolor:2>◆ Модератор"
     member: "<color:#929493>Участник</color>"
 
 friend:
@@ -56,7 +56,7 @@ friend:
   max_reached: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Достигнут лимит друзей"
   self_error: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Нельзя выбрать самого себя"
   list_header: "<fcolor:2>▋ Друзья: <online>/<count><br>"
-  list_line_online: "<status> <target> <hover:show_text:\"<fcolor:1>Пригласить в группу\"><click:run_command:\"/<party_cmd> invite <name>\"><fcolor:2>[+Группа]</fcolor:2></click></hover> <hover:show_text:\"<color:#ff7171>Удалить из друзей\"><click:suggest_command:\"/<friend_cmd> remove <name>\"><color:#ff7171>✕</color></click></hover>"
+  list_line_online: "<status> <target> <hover:show_text:\"<fcolor:1>Пригласить в группу\"><click:run_command:\"/<party_cmd> invite <name>\"><fcolor:2>[+Группа]</click></hover> <hover:show_text:\"<color:#ff7171>Удалить из друзей\"><click:suggest_command:\"/<friend_cmd> remove <name>\"><color:#ff7171>✕</color></click></hover>"
   list_line_offline: "<status> <color:#929493><target></color> <hover:show_text:\"<color:#ff7171>Удалить из друзей\"><click:suggest_command:\"/<friend_cmd> remove <name>\"><color:#ff7171>✕</color></click></hover>"
   list_footer: "<br><fcolor:2>▋ <click:run_command:\"<command> <prev_page>\">←</click> <fcolor:1>Страница: <current_page>/<last_page> <fcolor:2><click:run_command:\"<command> <next_page>\">→"
   list_empty: "<fcolor:1>☺ У тебя пока нет друзей. Добавь через <fcolor:2>/<friend_cmd> add <игрок>"
@@ -112,9 +112,9 @@ channel:
   owner_cannot_leave: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Владелец не может выйти — используй <fcolor:2>/<channel_cmd> delete <channel>"
   limit_reached: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Достигнут лимит каналов"
   list_header: "<fcolor:2>▋ Каналы: <count><br>"
-  list_line_join: "<hover:show_text:\"<fcolor:1>Тег: [<tag>]<br>Участников: <size>\"><fcolor:2><channel></fcolor:2> <color:#929493>[<tag>]</color></hover> <hover:show_text:\"<color:#98FB98>Войти в канал\"><click:run_command:\"/<channel_cmd> join <channel>\"><color:#98FB98>[Войти]</color></click></hover> <hover:show_text:\"<fcolor:1>Информация о канале\"><click:run_command:\"/<channel_cmd> info <channel>\"><fcolor:2>[Инфо]</fcolor:2></click></hover>"
-  list_line_password: "<hover:show_text:\"<fcolor:1>Тег: [<tag>]<br>Участников: <size><br>Нужен пароль\"><fcolor:2><channel></fcolor:2> <color:#929493>[<tag>] 🔒</color></hover> <hover:show_text:\"<color:#ffb74d>Ввести пароль\"><click:suggest_command:\"/<channel_cmd> join <channel> \"><color:#ffb74d>[Войти]</color></click></hover> <hover:show_text:\"<fcolor:1>Информация о канале\"><click:run_command:\"/<channel_cmd> info <channel>\"><fcolor:2>[Инфо]</fcolor:2></click></hover>"
-  list_line_joined: "<hover:show_text:\"<fcolor:1>Тег: [<tag>]<br>Участников: <size><br>Ты в этом канале\"><fcolor:2><channel></fcolor:2> <color:#929493>[<tag>]</color></hover> <hover:show_text:\"<color:#3de0d8>Писать в этот канал\"><click:run_command:\"/<channel_cmd> chat <channel>\"><color:#3de0d8>[Чат]</color></click></hover> <hover:show_text:\"<fcolor:1>Информация о канале\"><click:run_command:\"/<channel_cmd> info <channel>\"><fcolor:2>[Инфо]</fcolor:2></click></hover>"
+  list_line_join: "<hover:show_text:\"<fcolor:1>Тег: [<tag>]<br>Участников: <size>\"><fcolor:2><channel> <color:#929493>[<tag>]</color></hover> <hover:show_text:\"<color:#98FB98>Войти в канал\"><click:run_command:\"/<channel_cmd> join <channel>\"><color:#98FB98>[Войти]</color></click></hover> <hover:show_text:\"<fcolor:1>Информация о канале\"><click:run_command:\"/<channel_cmd> info <channel>\"><fcolor:2>[Инфо]</click></hover>"
+  list_line_password: "<hover:show_text:\"<fcolor:1>Тег: [<tag>]<br>Участников: <size><br>Нужен пароль\"><fcolor:2><channel> <color:#929493>[<tag>] 🔒</color></hover> <hover:show_text:\"<color:#ffb74d>Ввести пароль\"><click:suggest_command:\"/<channel_cmd> join <channel> \"><color:#ffb74d>[Войти]</color></click></hover> <hover:show_text:\"<fcolor:1>Информация о канале\"><click:run_command:\"/<channel_cmd> info <channel>\"><fcolor:2>[Инфо]</click></hover>"
+  list_line_joined: "<hover:show_text:\"<fcolor:1>Тег: [<tag>]<br>Участников: <size><br>Ты в этом канале\"><fcolor:2><channel> <color:#929493>[<tag>]</color></hover> <hover:show_text:\"<color:#3de0d8>Писать в этот канал\"><click:run_command:\"/<channel_cmd> chat <channel>\"><color:#3de0d8>[Чат]</color></click></hover> <hover:show_text:\"<fcolor:1>Информация о канале\"><click:run_command:\"/<channel_cmd> info <channel>\"><fcolor:2>[Инфо]</click></hover>"
   list_footer: "<br><fcolor:2>▋ <click:run_command:\"<command> <prev_page>\">←</click> <fcolor:1>Страница: <current_page>/<last_page> <fcolor:2><click:run_command:\"<command> <next_page>\">→"
   list_empty: "<fcolor:1>☺ Нет доступных каналов"
   invited: "<fcolor:1>✦ Игрок <fcolor:2><target><fcolor:1> приглашён в канал <fcolor:2><channel>"
