@@ -38,7 +38,7 @@ public record SocialMessageConfig(
             boolean enable,
             @JsonPropertyDescription("Whether your own messages/name also match <same_party> while in a party")
             boolean includeSelf,
-            @JsonPropertyDescription("Text or tag inserted when in the same party (e.g. \"<fcolor:2>\" or \"<fcolor:2>[Группа] \")")
+            @JsonPropertyDescription("Text or tag inserted when in the same party (e.g. \"<fcolor:2>\" or \"<fcolor:2>[Party] \")")
             String inParty,
             @JsonPropertyDescription("Text inserted when NOT in the same party")
             String notInParty
