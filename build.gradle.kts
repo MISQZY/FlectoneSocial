@@ -8,7 +8,6 @@ allprojects {
     version = providers.gradleProperty("pluginVersion").get()
 
     repositories {
-        mavenLocal()
         mavenCentral()
     }
 }
