@@ -136,7 +136,7 @@ All commands use FlectonePulse's native `SingleMessageParser` / `MessageParser` 
 ### 🏠 Custom Channels (`/channel`, `/ch`, `/room`)
 | Command / Trigger | Description |
 |---|---|
-| `/channel create <name> [tag] [password]` | Create a persistent SQL-backed room (supports Latin, Cyrillic &amp; Unicode names, optional salted SHA-256 password) |
+| `/channel create <name> [tag] [password]` | Create a persistent SQL-backed room (supports Latin, Cyrillic &amp; Unicode names, optional PBKDF2-HMAC-SHA256 password) |
 | `/channel join <name> [password]` / `leave <name>` | Join or leave a channel (valid invite bypasses private/password restrictions) |
 | `/channel [list] [page]` | Paginated list with hover info and clickable `[Join]` / `[Chat]` / `[Info]` |
 | `/channel info <name>` | View channel owner, tag, visibility, lock status, and members with localized roles |
@@ -208,7 +208,7 @@ placeholders:
 
 ### Bukkit Public API &amp; Events (Bukkit build)
 * Service registered in `Bukkit.getServicesManager()`: `org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPI`
-* Events: `FriendAddEvent`, `FriendRemoveEvent`, `PartyCreateEvent`, `PartyDisbandEvent`, `ChannelMessageEvent`
+* Events: `FriendAddEvent`, `FriendRemoveEvent`, `PartyCreateEvent`, `PartyDisbandEvent`, `PartyMemberJoinEvent`, `PartyMemberLeaveEvent`, `ChannelCreateEvent`, `ChannelDeleteEvent`, `ChannelMessageEvent`
 
 ---
 

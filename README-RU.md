@@ -136,7 +136,7 @@ FlectoneSocial интегрируется в штатную структуру �
 ### 🏠 Пользовательские каналы (`/channel`, `/ch`, `/room`)
 | Команда / триггер | Описание |
 |---|---|
-| `/channel create <имя> [тег] [пароль]` | Создать постоянный канал в БД (поддерживает кириллицу и Unicode, опционально пароль SHA-256 + соль) |
+| `/channel create <имя> [тег] [пароль]` | Создать постоянный канал в БД (поддерживает кириллицу и Unicode, опционально пароль PBKDF2-HMAC-SHA256) |
 | `/channel join <имя> [пароль]` / `leave <имя>` | Войти или выйти из канала (приглашение позволяет войти в приватный/запароленный канал) |
 | `/channel [list] [страница]` | Список публичных каналов с пагинацией и кнопками `[Войти]` / `[Чат]` / `[Инфо]` |
 | `/channel info <имя>` | Показать владельца, тег, доступ и список участников с локализованными ролями |
@@ -208,7 +208,7 @@ placeholders:
 
 ### Bukkit Public API и события (Bukkit-сборка)
 * Сервис в `Bukkit.getServicesManager()`: `org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPI`
-* События: `FriendAddEvent`, `FriendRemoveEvent`, `PartyCreateEvent`, `PartyDisbandEvent`, `ChannelMessageEvent`
+* События: `FriendAddEvent`, `FriendRemoveEvent`, `PartyCreateEvent`, `PartyDisbandEvent`, `PartyMemberJoinEvent`, `PartyMemberLeaveEvent`, `ChannelCreateEvent`, `ChannelDeleteEvent`, `ChannelMessageEvent`
 
 ---
 
