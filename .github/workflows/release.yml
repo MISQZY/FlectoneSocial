@@ -27,21 +27,26 @@ jobs:
       - name: Build and test
         run: ./gradlew check assemble
 
+      - name: Stage release jars
+        run: |
+          mkdir -p build/release
+          for jar in pulse-addon/build/libs/FlectoneSocial-Addon-*.jar minecraft/bukkit/build/libs/FlectoneSocial-Bukkit-*.jar; do
+            case "$jar" in
+              *-plain.jar) continue ;;
+              *) cp "$jar" build/release/ ;;
+            esac
+          done
+          ls -la build/release
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: flectonesocial-jars
-          path: |
-            pulse-addon/build/libs/FlectoneSocial-Addon-*.jar
-            !pulse-addon/build/libs/*-plain.jar
-            minecraft/bukkit/build/libs/FlectoneSocial-Bukkit-*.jar
+          path: build/release/*.jar
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            pulse-addon/build/libs/FlectoneSocial-Addon-*.jar
-            !pulse-addon/build/libs/*-plain.jar
-            minecraft/bukkit/build/libs/FlectoneSocial-Bukkit-*.jar
+          files: build/release/*.jar
