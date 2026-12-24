@@ -163,6 +163,10 @@ public final class PartyService {
             }
             UUID existingId = partyIdByPlayer.get(inviterUuid);
             if (existingId == null) {
+                int maxSize = limitResolver.maxPartySize(inviterUuid, cfg.maxPartySize());
+                if (maxSize > 0 && maxSize <= 1) {
+                    return PartyResult.of(Status.PARTY_FULL);
+                }
                 long now = System.currentTimeMillis();
                 UUID partyId = UUID.randomUUID();
                 Map<UUID, PartyMember> members = new LinkedHashMap<>();
@@ -181,10 +185,10 @@ public final class PartyService {
                 if (inviterMember == null || !inviterMember.role().canInvite()) {
                     return PartyResult.of(Status.NO_PERMISSION);
                 }
-            }
-            int maxSize = limitResolver.maxPartySize(party.leaderUuid(), cfg.maxPartySize());
-            if (maxSize > 0 && party.size() >= maxSize) {
-                return PartyResult.of(Status.PARTY_FULL);
+                int maxSize = limitResolver.maxPartySize(party.leaderUuid(), cfg.maxPartySize());
+                if (maxSize > 0 && party.size() >= maxSize) {
+                    return PartyResult.of(Status.PARTY_FULL);
+                }
             }
             long expiresAt = System.currentTimeMillis() + Math.max(10L, cfg.partyInviteExpireSeconds()) * 1_000L;
             invite = new PartyInvite(party.id(), inviterUuid, inviterName, targetUuid, expiresAt);
@@ -373,10 +377,13 @@ public final class PartyService {
             boolean anyOtherOnline = party.members().keySet().stream()
                     .anyMatch(id -> !id.equals(playerUuid) && isOnline.test(id));
             if (!anyOtherOnline) {
-                long graceSeconds = configSupplier.get().partyDisbandEmptySeconds();
-                if (graceSeconds <= 0) {
+                SocialFeatureConfig cfg = configSupplier.get();
+                long graceSeconds = cfg.partyDisbandEmptySeconds();
+                // On proxy networks, avoid instant disband on server switch even when graceSeconds == 0
+                boolean proxyActive = cfg.proxySyncEnabled() && messenger.isEnabled();
+                if (graceSeconds == 0 && !proxyActive) {
                     disbanded = removePartyLocked(partyId);
-                } else {
+                } else if (graceSeconds >= 0) {
                     emptySinceByParty.putIfAbsent(partyId, now);
                 }
             }
@@ -388,9 +395,13 @@ public final class PartyService {
     }
 
     public int purgeEmptyParties(Predicate<UUID> isOnline, long nowMillis) {
-        long graceSeconds = configSupplier.get().partyDisbandEmptySeconds();
+        SocialFeatureConfig cfg = configSupplier.get();
+        long graceSeconds = cfg.partyDisbandEmptySeconds();
         if (graceSeconds < 0) return 0;
-        long graceMillis = graceSeconds * 1_000L;
+        boolean proxyActive = cfg.proxySyncEnabled() && messenger.isEnabled();
+        // Enforce a minimum 15s grace window on proxy networks so cross-server switches never disband active parties
+        long effectiveGraceSeconds = (proxyActive && graceSeconds < 15L) ? 15L : graceSeconds;
+        long graceMillis = effectiveGraceSeconds * 1_000L;
 
         List<Party> toDisband = new ArrayList<>();
         synchronized (partyLock) {
@@ -536,9 +547,12 @@ public final class PartyService {
 
     public void purgeExpiredInvites() {
         long now = System.currentTimeMillis();
-        for (Map<UUID, PartyInvite> map : invitesByTarget.values()) {
-            map.values().removeIf(i -> i.isExpired(now));
-        }
+        invitesByTarget.forEach((uuid, map) -> {
+            map.values().removeIf(i -> i.isExpired(now) || !partiesById.containsKey(i.partyId()));
+            if (map.isEmpty()) {
+                invitesByTarget.remove(uuid, map);
+            }
+        });
     }
 
     private static UUID pickNextLeader(Party party) {

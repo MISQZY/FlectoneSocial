@@ -321,4 +321,80 @@ class SocialServicesTest {
         assertEquals(ChannelService.Status.SUCCESS,
                 core.channels().createChannel(alice, "Alice", "RoomTwo", "R2", null, true).status());
     }
+
+    @Test
+    void privateChannelWithPasswordStillRequiresInviteAndPreservesInviteWhenFull() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        UUID charlie = UUID.randomUUID();
+
+        // Create private channel WITH a password
+        var created = core.channels().createChannel(alice, "Alice", "Vault", "VLT", "secret", false);
+        assertEquals(ChannelService.Status.SUCCESS, created.status());
+
+        // Even with the right password, uninvited Bob must be rejected as PRIVATE_CHANNEL
+        assertEquals(ChannelService.Status.PRIVATE_CHANNEL,
+                core.channels().joinChannel(bob, "Bob", "Vault", "secret", false).status());
+
+        // Invite Bob, then cap channel size to 1 so join hits CHANNEL_FULL
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().inviteMember(alice, "Alice", "Vault", bob).status());
+        SocialFeatureConfig fullCfg = new SocialFeatureConfig(
+                true, 50, 120L, true,
+                true, 8, 60L, 120L,
+                true, 3, 1, 20, 8, 60L,
+                "@p", "@f", "#", true, true, true, true, true);
+        core.reload(StorageConfig.defaultH2(), fullCfg);
+        assertEquals(ChannelService.Status.CHANNEL_FULL,
+                core.channels().joinChannel(bob, "Bob", "Vault", null, false).status());
+        // Invite must NOT have been consumed on CHANNEL_FULL
+        assertEquals(1, core.channels().getInvitesFor(bob).size());
+
+        // Raise cap back -> Bob joins cleanly using preserved invite
+        core.reload(StorageConfig.defaultH2(), SocialFeatureConfig.defaults());
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().joinChannel(bob, "Bob", "Vault", null, false).status());
+        assertTrue(core.channels().getInvitesFor(bob).isEmpty());
+        assertEquals(ChannelService.Status.PRIVATE_CHANNEL,
+                core.channels().joinChannel(charlie, "Charlie", "Vault", "secret", false).status());
+    }
+
+    @Test
+    void channelTagRejectsQuotesAndMiniMessageSyntax() {
+        UUID alice = UUID.randomUUID();
+        assertEquals(ChannelService.Status.INVALID_NAME,
+                core.channels().createChannel(alice, "Alice", "GoodName", "bad\"tag", null, true).status());
+        assertEquals(ChannelService.Status.INVALID_NAME,
+                core.channels().createChannel(alice, "Alice", "GoodName", "<red>", null, true).status());
+    }
+
+    @Test
+    void partyInviteDoesNotLeaveOrphanPartyWhenMaxSizeIsOne() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+        core.setLimitResolver(new LimitResolver() {
+            @Override public int maxPartySize(UUID leaderUuid, int fallbackDefault) { return 1; }
+        });
+
+        var res = core.parties().invite(alice, "Alice", bob, "Bob");
+        assertEquals(PartyService.Status.PARTY_FULL, res.status());
+        assertTrue(core.parties().getPartyOf(alice).isEmpty());
+    }
+
+    @Test
+    void chatRouterIgnoresUnknownHashtagWordsAndRespectsTriggerOnlyMode() {
+        UUID alice = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().setChatMode(alice, "Alice", ChatMode.PARTY, null);
+
+        // #123456 is not an existing channel -> must NOT be hijacked
+        assertTrue(core.chatRouter().resolveTriggerOnly("#123456 look at this issue").isEmpty());
+
+        // resolveTriggerOnly ignores toggled ChatMode.PARTY so non-social native chats aren't hijacked
+        assertTrue(core.chatRouter().resolveTriggerOnly("plain message in global chat").isEmpty());
+        assertEquals(ChatMode.FRIENDS,
+                core.chatRouter().resolveTriggerOnly("@f explicit trigger").orElseThrow().targetMode());
+    }
 }

@@ -11,6 +11,8 @@ import java.util.function.Supplier;
 /**
  * Resolves whether a raw outgoing chat message should be routed into Party, Friends,
  * or a Custom Channel based on message prefix triggers or the player's toggled {@link ChatMode}.
+ *
+ * <p>Uses strictly non-blocking cached lookups so chat threads never execute SQL queries.</p>
  */
 public final class SocialChatRouter {
 
@@ -18,17 +20,25 @@ public final class SocialChatRouter {
 
     private final Supplier<SocialFeatureConfig> configSupplier;
     private final FriendService friendService;
+    private final ChannelService channelService;
 
-    public SocialChatRouter(Supplier<SocialFeatureConfig> configSupplier, FriendService friendService) {
+    public SocialChatRouter(Supplier<SocialFeatureConfig> configSupplier,
+                            FriendService friendService,
+                            ChannelService channelService) {
         this.configSupplier = configSupplier;
         this.friendService = friendService;
+        this.channelService = channelService;
     }
 
-    public Optional<RouteDecision> resolve(UUID senderUuid, String senderName, String rawMessage) {
+    /**
+     * Resolves explicit prefix triggers ({@code @p}, {@code @f}, {@code #<channel>}) only,
+     * ignoring toggled {@link ChatMode}. Used when FlectonePulse already matched a non-social
+     * native chat (e.g. {@code global} or {@code local} via {@code /chatsetting}).
+     */
+    public Optional<RouteDecision> resolveTriggerOnly(String rawMessage) {
         if (rawMessage == null || rawMessage.isBlank()) return Optional.empty();
         SocialFeatureConfig cfg = configSupplier.get();
 
-        // 1. Explicit prefix triggers take precedence over toggled chat mode
         String partyTrigger = cfg.partyChatTrigger();
         if (cfg.partiesEnabled() && isNonEmpty(partyTrigger) && startsWithTrigger(rawMessage, partyTrigger)) {
             String stripped = rawMessage.substring(partyTrigger.length()).trim();
@@ -52,14 +62,31 @@ public final class SocialChatRouter {
             if (spaceIdx > 0) {
                 String maybeChannel = rest.substring(0, spaceIdx).trim();
                 String body = rest.substring(spaceIdx + 1).trim();
-                if (!maybeChannel.isEmpty() && !body.isEmpty()) {
+                // Only hijack #<word> messages if <word> actually matches an existing channel
+                if (!maybeChannel.isEmpty() && !body.isEmpty()
+                        && (channelService == null || channelService.getChannel(maybeChannel).isPresent())) {
                     return Optional.of(new RouteDecision(ChatMode.CHANNEL, maybeChannel, body));
                 }
             }
         }
 
-        // 2. Fallback to player's persistent ChatMode
-        SocialSettings settings = friendService.getSettings(senderUuid, senderName);
+        return Optional.empty();
+    }
+
+    public Optional<RouteDecision> resolve(UUID senderUuid, String senderName, String rawMessage) {
+        if (rawMessage == null || rawMessage.isBlank()) return Optional.empty();
+
+        // 1. Explicit prefix triggers take precedence over toggled chat mode
+        Optional<RouteDecision> triggerDecision = resolveTriggerOnly(rawMessage);
+        if (triggerDecision.isPresent()) {
+            return triggerDecision;
+        }
+
+        // 2. Fallback to player's cached ChatMode (never hits SQL on chat thread)
+        SocialFeatureConfig cfg = configSupplier.get();
+        SocialSettings settings = friendService.getCachedSettings(senderUuid).orElse(null);
+        if (settings == null) return Optional.empty();
+
         return switch (settings.chatMode()) {
             case DEFAULT -> Optional.empty();
             case PARTY -> cfg.partiesEnabled()

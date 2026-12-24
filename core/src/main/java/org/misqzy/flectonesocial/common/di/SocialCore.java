@@ -61,7 +61,7 @@ public final class SocialCore {
         this.friendService = new FriendService(platform, this.messenger, this::storage, this::featureConfig);
         this.partyService = new PartyService(platform, this.messenger, this::featureConfig, this.friendService);
         this.channelService = new ChannelService(platform, this.messenger, this::storage, this::featureConfig);
-        this.chatRouter = new SocialChatRouter(this::featureConfig, this.friendService);
+        this.chatRouter = new SocialChatRouter(this::featureConfig, this.friendService, this.channelService);
 
         this.channelService.loadAllFromStorage();
         this.messenger.setIncomingHandler(this::handleIncomingSync);
@@ -126,6 +126,7 @@ public final class SocialCore {
             try {
                 this.state = new CoreState(newStorageConfig, newFeatureConfig, nextStorage);
                 if (needReconnect) {
+                    friendService.clearCaches();
                     channelService.loadAllFromStorage();
                 }
             } catch (RuntimeException e) {
@@ -192,7 +193,7 @@ public final class SocialCore {
         }
 
         logger.severe(config.storageType() + " storage unavailable; falling back to embedded H2.");
-        Storage fallback = StorageFactory.createFallback(logger, platform.dataFolder(), platform.driverProvider());
+        Storage fallback = StorageFactory.createFallback(logger, platform.dataFolder(), config, platform.driverProvider());
         if (fallback.initialize()) {
             return fallback;
         }

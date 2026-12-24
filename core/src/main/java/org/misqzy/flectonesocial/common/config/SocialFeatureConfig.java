@@ -18,6 +18,7 @@ public record SocialFeatureConfig(
         int maxChannelMembers,
         int maxChannelNameLength,
         int maxChannelTagLength,
+        long channelInviteExpireSeconds,
         String partyChatTrigger,
         String friendChatTrigger,
         String channelChatTrigger,
@@ -32,7 +33,7 @@ public record SocialFeatureConfig(
         return new SocialFeatureConfig(
                 true, 50, 120L, true,
                 true, 8, 60L, 120L,
-                true, 3, 50, 20, 8,
+                true, 3, 50, 20, 8, 60L,
                 "@p", "@f", "#",
                 true,
                 true, true, true, true
