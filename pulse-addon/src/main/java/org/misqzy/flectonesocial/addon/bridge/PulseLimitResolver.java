@@ -71,7 +71,7 @@ public final class PulseLimitResolver implements LimitResolver {
         sortedDesc.sort(Comparator.reverseOrder());
         for (Integer tier : sortedDesc) {
             if (tier != null && tier > 0 && checker.check(fPlayer, prefix + tier)) {
-                return Math.max(tier, fallbackDefault);
+                return tier;
             }
         }
         return fallbackDefault;

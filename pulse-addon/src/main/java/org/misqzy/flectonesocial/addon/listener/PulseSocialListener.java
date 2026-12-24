@@ -123,29 +123,41 @@ public final class PulseSocialListener implements PulseListener {
         if (ctx instanceof ChatMessageContext chatCtx) {
             String chatName = chatCtx.chat().name();
             if (PulseChatRegistrar.CHAT_PARTY.equals(chatName)) {
-                chatDispatcher.sendPartyChat(sender, rawMessage, false);
+                chatDispatcher.sendPartyChat(sender, rawMessage, true);
                 return event.withCancelled(true);
             }
             if (PulseChatRegistrar.CHAT_FRIENDS.equals(chatName)) {
-                chatDispatcher.sendFriendChat(sender, rawMessage, false);
+                chatDispatcher.sendFriendChat(sender, rawMessage, true);
                 return event.withCancelled(true);
             }
             if (PulseChatRegistrar.CHAT_CHANNEL.equals(chatName)) {
                 routeChannelChat(sender, rawMessage);
                 return event.withCancelled(true);
             }
+
+            // Player is speaking in a non-social FlectonePulse chat (e.g. global/local via /chatsetting
+            // or an explicit trigger like "!hello"). Only honour explicit social prefix triggers here
+            // and never hijack the message with a stale core ChatMode.
+            Optional<SocialChatRouter.RouteDecision> triggerOpt = core.chatRouter().resolveTriggerOnly(rawMessage);
+            if (triggerOpt.isEmpty()) {
+                syncStaleChatModeAsync(sender);
+                return event;
+            }
+            return dispatchRouteDecision(event, sender, triggerOpt.get());
         }
 
-        // 2. Fallback for toggled core ChatMode when FlectonePulse chat wasn't matched directly
+        // 2. Fallback for platforms/contexts without ChatMessageContext
         Optional<SocialChatRouter.RouteDecision> decisionOpt =
                 core.chatRouter().resolve(sender.uuid(), sender.name(), rawMessage);
         if (decisionOpt.isEmpty()) return event;
+        return dispatchRouteDecision(event, sender, decisionOpt.get());
+    }
 
-        SocialChatRouter.RouteDecision decision = decisionOpt.get();
+    private Event dispatchRouteDecision(MessagePrepareEvent event, FPlayer sender, SocialChatRouter.RouteDecision decision) {
         boolean routed = switch (decision.targetMode()) {
-            case PARTY -> chatDispatcher.sendPartyChat(sender, decision.strippedMessage(), false);
-            case FRIENDS -> chatDispatcher.sendFriendChat(sender, decision.strippedMessage(), false);
-            case CHANNEL -> chatDispatcher.sendChannelChat(sender, decision.channelName(), decision.strippedMessage(), false);
+            case PARTY -> chatDispatcher.sendPartyChat(sender, decision.strippedMessage(), true);
+            case FRIENDS -> chatDispatcher.sendFriendChat(sender, decision.strippedMessage(), true);
+            case CHANNEL -> chatDispatcher.sendChannelChat(sender, decision.channelName(), decision.strippedMessage(), true);
             case DEFAULT -> false;
         };
 
@@ -155,6 +167,14 @@ public final class PulseSocialListener implements PulseListener {
         return event;
     }
 
+    private void syncStaleChatModeAsync(FPlayer sender) {
+        SocialSettings cached = core.friends().getCachedSettings(sender.uuid()).orElse(null);
+        if (cached != null && cached.chatMode() != ChatMode.DEFAULT) {
+            core.platform().scheduler().runAsync(() ->
+                    core.friends().setChatMode(sender.uuid(), sender.name(), ChatMode.DEFAULT, cached.activeChannelName()));
+        }
+    }
+
     private void routeChannelChat(FPlayer sender, String rawMessage) {
         String trimmed = rawMessage.trim();
         int space = trimmed.indexOf(' ');
@@ -162,12 +182,12 @@ public final class PulseSocialListener implements PulseListener {
             String candidateName = trimmed.substring(0, space);
             Optional<CustomChannel> explicit = core.channels().getChannel(candidateName);
             if (explicit.isPresent() && explicit.get().isMember(sender.uuid())) {
-                chatDispatcher.sendChannelChat(sender, explicit.get().name(), trimmed.substring(space + 1).trim(), false);
+                chatDispatcher.sendChannelChat(sender, explicit.get().name(), trimmed.substring(space + 1).trim(), true);
                 return;
             }
         }
-        SocialSettings settings = core.friends().getSettings(sender.uuid(), sender.name());
-        String activeChannel = settings.activeChannelName();
+        SocialSettings settings = core.friends().getCachedSettings(sender.uuid()).orElse(null);
+        String activeChannel = settings != null ? settings.activeChannelName() : null;
         if (activeChannel == null || activeChannel.isBlank()) {
             Collection<CustomChannel> joined = core.channels().getChannelsOf(sender.uuid());
             if (!joined.isEmpty()) {
@@ -175,9 +195,9 @@ public final class PulseSocialListener implements PulseListener {
             }
         }
         if (activeChannel != null && !activeChannel.isBlank()) {
-            chatDispatcher.sendChannelChat(sender, activeChannel, trimmed, false);
+            chatDispatcher.sendChannelChat(sender, activeChannel, trimmed, true);
         } else {
-            chatDispatcher.sendChannelChat(sender, "", trimmed, false);
+            chatDispatcher.sendChannelChat(sender, "", trimmed, true);
         }
     }
 
@@ -227,17 +247,20 @@ public final class PulseSocialListener implements PulseListener {
         }
         if (updated.hasTag("channel_name")) {
             TagResolver r = pipeline.resolver("channel_name", (queue, context) -> {
-                SocialSettings s = core.friends().getSettings(sender.uuid(), sender.name());
-                String name = s.activeChannelName() == null ? "" : s.activeChannelName();
-                return Tag.selfClosingInserting(Component.text(name));
+                String name = core.friends().getCachedSettings(sender.uuid())
+                        .map(SocialSettings::activeChannelName)
+                        .orElse("");
+                return Tag.selfClosingInserting(Component.text(name == null ? "" : name));
             });
             updated = updated.addTagResolver(r);
         }
         if (updated.hasTag("channel_tag")) {
             TagResolver r = pipeline.resolver("channel_tag", (queue, context) -> {
-                SocialSettings s = core.friends().getSettings(sender.uuid(), sender.name());
-                String tag = s.activeChannelName() == null ? ""
-                        : core.channels().getChannel(s.activeChannelName()).map(CustomChannel::tag).orElse("");
+                String activeCh = core.friends().getCachedSettings(sender.uuid())
+                        .map(SocialSettings::activeChannelName)
+                        .orElse(null);
+                String tag = activeCh == null ? ""
+                        : core.channels().getChannel(activeCh).map(CustomChannel::tag).orElse("");
                 return Tag.selfClosingInserting(Component.text(tag));
             });
             updated = updated.addTagResolver(r);
@@ -245,7 +268,7 @@ public final class PulseSocialListener implements PulseListener {
         if (updated.hasTag("friends_online")) {
             TagResolver r = pipeline.resolver("friends_online", (queue, context) -> {
                 boolean respectVanish = core.featureConfig().respectVanish();
-                Set<UUID> friendIds = core.friends().getFriendUuids(sender.uuid());
+                Set<UUID> friendIds = core.friends().getCachedFriendUuids(sender.uuid());
                 int online = 0;
                 for (UUID id : friendIds) {
                     FPlayer fp = fPlayerService.getFPlayer(id);
@@ -289,7 +312,7 @@ public final class PulseSocialListener implements PulseListener {
                 || sender.uuid().equals(receiver.uuid())) {
             return sameFriend.safeNotFriend();
         }
-        return core.friends().areFriends(sender.uuid(), receiver.uuid())
+        return core.friends().areFriendsCached(sender.uuid(), receiver.uuid())
                 ? sameFriend.safeIsFriend()
                 : sameFriend.safeNotFriend();
     }

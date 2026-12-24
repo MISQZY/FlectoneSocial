@@ -25,6 +25,7 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation("net.flectone.pulse:api:${project.findProperty("flectonePulseVersion")}")
+    testRuntimeOnly("com.h2database:h2:${project.findProperty("h2Version")}")
 }
 
 tasks.test {

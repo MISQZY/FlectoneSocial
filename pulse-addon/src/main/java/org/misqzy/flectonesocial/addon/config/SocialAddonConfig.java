@@ -97,8 +97,14 @@ public record SocialAddonConfig(
             @JsonPropertyDescription("Maximum length of a channel name")
             int maxNameLength,
             @JsonPropertyDescription("Maximum length of a channel chat tag")
-            int maxTagLength
-    ) {}
+            int maxTagLength,
+            @JsonPropertyDescription("Seconds before an unanswered channel invite expires")
+            long inviteExpireSeconds
+    ) {
+        public long safeInviteExpireSeconds() {
+            return inviteExpireSeconds > 0 ? inviteExpireSeconds : 60L;
+        }
+    }
 
     public Limits safeLimits() {
         return limits != null ? limits : new Limits(null, null, null);
@@ -113,11 +119,7 @@ public record SocialAddonConfig(
     }
 
     public Channels safeChannels() {
-        return channels != null ? channels : new Channels(true, 3, 50, 20, 8);
-    }
-
-    public SocialFeatureConfig toFeatureConfig() {
-        return toFeatureConfig("@p", "@f", "#");
+        return channels != null ? channels : new Channels(true, 3, 50, 20, 8, 60L);
     }
 
     public SocialFeatureConfig toFeatureConfig(String partyTrigger, String friendTrigger, String channelTrigger) {
@@ -129,6 +131,7 @@ public record SocialAddonConfig(
                 f.enable(), f.maxFriends(), f.requestExpireSeconds(), f.joinQuitNotify(),
                 p.enable(), p.maxSize(), p.inviteExpireSeconds(), p.disbandEmptySeconds(),
                 c.enable(), c.maxPerPlayer(), c.maxMembers(), c.maxNameLength(), c.maxTagLength(),
+                c.safeInviteExpireSeconds(),
                 partyTrigger == null ? "" : partyTrigger,
                 friendTrigger == null ? "" : friendTrigger,
                 channelTrigger == null ? "" : channelTrigger,

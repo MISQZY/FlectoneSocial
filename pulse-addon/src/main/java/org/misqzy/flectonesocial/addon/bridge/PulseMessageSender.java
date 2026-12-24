@@ -7,6 +7,7 @@ import net.flectone.pulse.config.Permission;
 import net.flectone.pulse.constant.MessageFlag;
 import net.flectone.pulse.constant.ModuleName;
 import net.flectone.pulse.dispatcher.MessageDispatcher;
+import net.flectone.pulse.library.adventure.text.Component;
 import net.flectone.pulse.library.adventure.text.minimessage.tag.resolver.TagResolver;
 import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.model.event.EventMetadata;
@@ -18,20 +19,26 @@ import net.flectone.pulse.model.value.Sound;
 import net.flectone.pulse.module.message.chat.ChatModule;
 import net.flectone.pulse.module.message.chat.model.Chat;
 import net.flectone.pulse.pipeline.MessagePipeline;
+import org.misqzy.flectonesocial.addon.config.SocialCommandConfig;
 import org.misqzy.flectonesocial.addon.config.SocialLocalization;
 import org.misqzy.flectonesocial.addon.config.SocialMessageConfig;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Sends localized system notifications, paginated FlectonePulse-style lists, and social chat
  * messages through FlectonePulse's {@link MessageDispatcher} under {@link ModuleName#ADDON}.
  */
 public final class PulseMessageSender {
+
+    private static final Pattern PLACEHOLDER_TOKEN = Pattern.compile("<([a-zA-Z0-9_]+)>");
 
     private static final MessageFlag[] SYSTEM_DISABLED_FLAGS = {
             MessageFlag.LEGACY_COLOR_CONVERSION,
@@ -58,11 +65,14 @@ public final class PulseMessageSender {
     private volatile MessagePipeline pipeline;
     private volatile ChatModule chatModule;
     private final AddonConfig<SocialMessageConfig> messageConfig;
+    private final AddonConfig<SocialCommandConfig> commandConfig;
     private final AddonLocalization<SocialLocalization> localization;
 
     public PulseMessageSender(AddonConfig<SocialMessageConfig> messageConfig,
+                              AddonConfig<SocialCommandConfig> commandConfig,
                               AddonLocalization<SocialLocalization> localization) {
         this.messageConfig = messageConfig;
+        this.commandConfig = commandConfig;
         this.localization = localization;
     }
 
@@ -76,6 +86,18 @@ public final class PulseMessageSender {
         return localization.get(player);
     }
 
+    public Map<String, String> commandAliasPlaceholders() {
+        SocialCommandConfig cfg = commandConfig != null ? commandConfig.get() : null;
+        if (cfg == null) {
+            return Map.of("friend_cmd", "friend", "party_cmd", "party", "channel_cmd", "channel");
+        }
+        return Map.of(
+                "friend_cmd", cfg.safeFriendAliases().getFirst(),
+                "party_cmd", cfg.safePartyAliases().getFirst(),
+                "channel_cmd", cfg.safeChannelAliases().getFirst()
+        );
+    }
+
     public void sendSystem(FPlayer receiver, Function<SocialLocalization, String> templateSelector,
                            Map<String, String> placeholders) {
         sendSystem(receiver, templateSelector, placeholders, Map.of(), false, true);
@@ -84,11 +106,6 @@ public final class PulseMessageSender {
     public void sendSystem(FPlayer receiver, Function<SocialLocalization, String> templateSelector,
                            Map<String, String> escapedPlaceholders, Map<String, String> rawPlaceholders) {
         sendSystem(receiver, templateSelector, escapedPlaceholders, rawPlaceholders, false, true);
-    }
-
-    public void sendSystemLine(FPlayer receiver, Function<SocialLocalization, String> templateSelector,
-                               Map<String, String> placeholders) {
-        sendSystem(receiver, templateSelector, placeholders, Map.of(), false, false);
     }
 
     public void sendNotify(FPlayer receiver, Function<SocialLocalization, String> templateSelector,
@@ -104,6 +121,7 @@ public final class PulseMessageSender {
         SocialMessageConfig cfg = messageConfig.get();
         if (!cfg.enable()) return;
 
+        Map<String, String> mergedRaw = mergeRawWithCommands(rawPlaceholders);
         Destination dest = isNotify ? cfg.safeNotifyDestination() : cfg.safeDestination();
         active.dispatch(EventMetadata.builder()
                 .filter(receiver)
@@ -113,7 +131,7 @@ public final class PulseMessageSender {
                     SocialLocalization loc = localization.get(target);
                     String template = templateSelector.apply(loc);
                     String prefix = includePrefix ? safe(loc.prefix()) : "";
-                    String full = prefix + applyPlaceholders(safe(template), escapedPlaceholders, rawPlaceholders);
+                    String full = prefix + applyPlaceholders(safe(template), escapedPlaceholders, mergedRaw);
                     var builder = MessageContext.builder()
                             .module(ModuleName.ADDON)
                             .sender(target)
@@ -137,6 +155,7 @@ public final class PulseMessageSender {
         SocialMessageConfig cfg = messageConfig.get();
         if (!cfg.enable()) return;
 
+        String withCommands = applyPlaceholders(message, Map.of(), commandAliasPlaceholders());
         TagResolver safeResolver = tagResolver != null ? tagResolver : TagResolver.empty();
         active.dispatch(EventMetadata.builder()
                 .filter(receiver)
@@ -147,7 +166,7 @@ public final class PulseMessageSender {
                             .module(ModuleName.ADDON)
                             .sender(target)
                             .receiver(target)
-                            .message(message)
+                            .message(withCommands)
                             .tagResolver(safeResolver);
                     for (MessageFlag flag : SYSTEM_DISABLED_FLAGS) {
                         builder.flag(flag, false);
@@ -164,7 +183,7 @@ public final class PulseMessageSender {
         return chatType == null || Boolean.TRUE.equals(chatType.enable());
     }
 
-    public void sendChat(FPlayer sender, Collection<FPlayer> receivers,
+    public void sendChat(FPlayer sender, String senderName, Collection<FPlayer> receivers,
                          String pulseChatKey,
                          Map<String, String> placeholders, String rawPlayerMessage) {
         MessageDispatcher active = this.dispatcher;
@@ -183,6 +202,8 @@ public final class PulseMessageSender {
         MessagePipeline activePipeline = this.pipeline;
         ChatModule activeChat = this.chatModule;
         String safeFallbackMessage = escapeMiniMessage(rawPlayerMessage);
+        String resolvedSenderName = safe(senderName);
+        boolean knownSender = sender != null && !sender.isUnknown();
 
         Destination destination = cfg.safeDestination();
         Pair<Sound, net.flectone.pulse.config.setting.PermissionSetting> sound = null;
@@ -213,7 +234,7 @@ public final class PulseMessageSender {
                         template = PulseChatRegistrar.defaultFormat(pulseChatKey);
                     }
 
-                    FPlayer effectiveSender = (sender != null && !sender.isUnknown()) ? sender : receiver;
+                    FPlayer effectiveSender = knownSender ? sender : receiver;
                     String formatted = applyPlaceholders(template, placeholders);
 
                     var builder = MessageContext.builder()
@@ -223,10 +244,23 @@ public final class PulseMessageSender {
                             .flag(MessageFlag.USE_CACHE, false);
 
                     if (activePipeline != null) {
-                        builder.message(formatted)
-                                .tagResolver(activePipeline.messageTag(effectiveSender, receiver, rawPlayerMessage));
+                        TagResolver messageTag = activePipeline.messageTag(effectiveSender, receiver, rawPlayerMessage);
+                        if (!knownSender && !resolvedSenderName.isEmpty()) {
+                            // Cross-server sender is unknown locally: bind <display_name> explicitly so
+                            // receivers never see their own display_name as the remote sender.
+                            TagResolver displayNameTag = activePipeline.resolver(
+                                    "display_name", Component.text(resolvedSenderName));
+                            builder.message(formatted)
+                                    .tagResolver(TagResolver.resolver(messageTag, displayNameTag));
+                        } else {
+                            builder.message(formatted).tagResolver(messageTag);
+                        }
                     } else {
-                        builder.message(formatted.replace("<message>", safeFallbackMessage));
+                        String fallback = formatted.replace("<message>", safeFallbackMessage);
+                        if (!knownSender && !resolvedSenderName.isEmpty()) {
+                            fallback = fallback.replace("<display_name>", escapeMiniMessage(resolvedSenderName));
+                        }
+                        builder.message(fallback);
                     }
                     return builder.build();
                 });
@@ -234,6 +268,9 @@ public final class PulseMessageSender {
         active.dispatch(metadataBuilder.build(), targets);
     }
 
+    /**
+     * Single-pass placeholder substitution so substituted values are never re-scanned as template tokens.
+     */
     public static String applyPlaceholders(String template, Map<String, String> placeholders) {
         return applyPlaceholders(template, placeholders, Map.of());
     }
@@ -241,27 +278,51 @@ public final class PulseMessageSender {
     public static String applyPlaceholders(String template,
                                            Map<String, String> escapedPlaceholders,
                                            Map<String, String> rawPlaceholders) {
-        String out = safe(template);
-        if (rawPlaceholders != null && !rawPlaceholders.isEmpty()) {
-            for (Map.Entry<String, String> entry : rawPlaceholders.entrySet()) {
-                out = out.replace("<" + entry.getKey() + ">", safe(entry.getValue()));
+        String source = safe(template);
+        boolean hasEscaped = escapedPlaceholders != null && !escapedPlaceholders.isEmpty();
+        boolean hasRaw = rawPlaceholders != null && !rawPlaceholders.isEmpty();
+        if (!hasEscaped && !hasRaw) return source;
+
+        Matcher matcher = PLACEHOLDER_TOKEN.matcher(source);
+        StringBuilder out = new StringBuilder(source.length() + 32);
+        while (matcher.find()) {
+            String key = matcher.group(1);
+            String replacement = null;
+            if (hasEscaped && escapedPlaceholders.containsKey(key)) {
+                replacement = escapeMiniMessage(escapedPlaceholders.get(key));
+            } else if (hasRaw && rawPlaceholders.containsKey(key)) {
+                replacement = safe(rawPlaceholders.get(key));
+            }
+            if (replacement != null) {
+                matcher.appendReplacement(out, Matcher.quoteReplacement(replacement));
+            } else {
+                matcher.appendReplacement(out, Matcher.quoteReplacement(matcher.group(0)));
             }
         }
-        if (escapedPlaceholders != null && !escapedPlaceholders.isEmpty()) {
-            for (Map.Entry<String, String> entry : escapedPlaceholders.entrySet()) {
-                out = out.replace("<" + entry.getKey() + ">", escapeMiniMessage(entry.getValue()));
-            }
-        }
-        return out;
+        matcher.appendTail(out);
+        return out.toString();
     }
 
     /**
-     * Neutralizes untrusted user-supplied MiniMessage tags so player names / chat text
-     * cannot inject arbitrary formatting or click events into system/chat templates.
+     * Neutralizes untrusted user-supplied MiniMessage tags and attribute quotes so player names,
+     * channel tags, or chat text cannot break quoted MiniMessage attributes or inject click events.
      */
     public static String escapeMiniMessage(String input) {
         if (input == null || input.isEmpty()) return "";
-        return input.replace("\\", "\\\\").replace("<", "\\<");
+        return input
+                .replace("\\", "\\\\")
+                .replace("<", "\\<")
+                .replace("\"", "\\\"");
+    }
+
+    private Map<String, String> mergeRawWithCommands(Map<String, String> rawPlaceholders) {
+        Map<String, String> defaults = commandAliasPlaceholders();
+        if (rawPlaceholders == null || rawPlaceholders.isEmpty()) {
+            return defaults;
+        }
+        Map<String, String> merged = new HashMap<>(defaults);
+        merged.putAll(rawPlaceholders);
+        return merged;
     }
 
     private static String safe(String s) {

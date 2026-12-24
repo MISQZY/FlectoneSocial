@@ -3,6 +3,7 @@ package org.misqzy.flectonesocial.addon;
 import net.flectone.pulse.AddonInitializer;
 import net.flectone.pulse.FlectonePulse;
 import net.flectone.pulse.annotation.Addon;
+import net.flectone.pulse.annotation.Pulse;
 import net.flectone.pulse.checker.PermissionChecker;
 import net.flectone.pulse.config.AddonConfig;
 import net.flectone.pulse.config.AddonLocalization;
@@ -10,8 +11,11 @@ import net.flectone.pulse.constant.AddonFileTarget;
 import net.flectone.pulse.dispatcher.MessageDispatcher;
 import net.flectone.pulse.file.FileFacade;
 import net.flectone.pulse.file.FilePathProvider;
+import net.flectone.pulse.listener.PulseListener;
 import net.flectone.pulse.logging.FLogger;
 import net.flectone.pulse.model.entity.FPlayer;
+import net.flectone.pulse.model.event.Event;
+import net.flectone.pulse.model.event.lifecycle.ReloadEvent;
 import net.flectone.pulse.module.command.spy.SpyModule;
 import net.flectone.pulse.module.message.chat.ChatModule;
 import net.flectone.pulse.parser.string.MessageParser;
@@ -49,11 +53,15 @@ import org.misqzy.flectonesocial.common.config.SocialFeatureConfig;
 import org.misqzy.flectonesocial.common.config.StorageConfig;
 import org.misqzy.flectonesocial.common.di.SocialCore;
 import org.misqzy.flectonesocial.common.event.SocialEventListener;
+import org.misqzy.flectonesocial.common.log.PluginLog;
 import org.misqzy.flectonesocial.common.service.LimitResolver;
 import org.misqzy.flectonesocial.common.storage.LibbyDriverProvider;
 
+import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
 /**
@@ -79,9 +87,12 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     private volatile SocialEventListener eventListener;
     private volatile LimitResolver customLimitResolver;
     private volatile FPlayerService activeFPlayerService;
+    private volatile SocialService activePulseSocialService;
     private volatile PermissionChecker activePermissionChecker;
     private volatile CommandRegistry activeCommandRegistry;
     private volatile LimitResolver pulseLimitResolver;
+    private volatile boolean pulseReloadInProgress;
+    private final AtomicBoolean reloadTrackerRegistered = new AtomicBoolean();
 
     private AddonConfig<SocialAddonConfig> addonConfig;
     private AddonConfig<SocialMessageConfig> messageConfig;
@@ -126,6 +137,14 @@ public final class FlectoneSocialAddon implements AddonInitializer {
 
     public LimitResolver pulseLimitResolver() {
         return pulseLimitResolver;
+    }
+
+    public FPlayerService fPlayerService() {
+        return activeFPlayerService;
+    }
+
+    public SocialService pulseSocialService() {
+        return activePulseSocialService;
     }
 
     public void setLimitResolver(LimitResolver resolver) {
@@ -199,9 +218,10 @@ public final class FlectoneSocialAddon implements AddonInitializer {
 
         FPlayerService fPlayerService = flectonePulse.get(FPlayerService.class);
         PermissionChecker permissionChecker = flectonePulse.get(PermissionChecker.class);
-        this.activeFPlayerService = fPlayerService;
-        this.activePermissionChecker = permissionChecker;
         SocialService pulseSocialService = flectonePulse.get(SocialService.class);
+        this.activeFPlayerService = fPlayerService;
+        this.activePulseSocialService = pulseSocialService;
+        this.activePermissionChecker = permissionChecker;
         MuteSender muteSender = flectonePulse.get(MuteSender.class);
         SpyModule spyModule = tryGet(flectonePulse, SpyModule.class);
         ProxyRegistry proxyRegistry = flectonePulse.get(ProxyRegistry.class);
@@ -219,7 +239,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         ChatModule chatModule = tryGet(flectonePulse, ChatModule.class);
 
         if (messageSender == null) {
-            messageSender = new PulseMessageSender(messageConfig, localization);
+            messageSender = new PulseMessageSender(messageConfig, commandConfig, localization);
         }
         messageSender.attach(flectonePulse.get(MessageDispatcher.class), pipeline, chatModule);
 
@@ -258,6 +278,9 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         chatDispatcher.attach(fPlayerService, pulseSocialService, muteSender, spyModule);
 
         ListenerRegistry listeners = flectonePulse.get(ListenerRegistry.class);
+        if (reloadTrackerRegistered.compareAndSet(false, true)) {
+            listeners.registerPermanent(new ReloadTracker(this));
+        }
         listeners.register(proxyMessenger);
         if (socialListener != null) socialListener.deactivate();
         socialListener = new PulseSocialListener(
@@ -276,8 +299,18 @@ public final class FlectoneSocialAddon implements AddonInitializer {
                 flectonePulse.get(MessageParser.class),
                 addonConfig, commandConfig, permissionConfig,
                 () -> {
+                    try {
+                        fileFacade.reload();
+                    } catch (IOException | RuntimeException e) {
+                        PluginLog.warn(logger, "reloading FlectonePulse config files", e);
+                    }
                     StorageConfig reloadedStorage = StorageConfigLoader.loadOrInstall(resolvedDataDir, logger);
                     core.reload(reloadedStorage, buildFeatureConfig(fileFacade));
+                    for (FPlayer online : fPlayerService.getPlatformFPlayers()) {
+                        if (!online.isUnknown() && !online.isConsole()) {
+                            core.friends().loadPlayer(online.uuid(), online.name());
+                        }
+                    }
                 }
         );
         commands.registerAll(commandRegistry);
@@ -295,10 +328,9 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     @Override
     public void onDisable() {
         deactivateRuntime();
-        // Note: onDisable() is called both during /flectonepulse reload AND on server shutdown.
-        // Keeping SocialCore alive across reloads avoids tearing down the HikariCP pool unnecessarily;
-        // full shutdown occurs via shutdownFully() or when FlectonePulse is shutting down.
-        if (net.flectone.pulse.FlectonePulseAPI.isDisabling()) {
+        // Keep SocialCore/HikariCP alive ONLY across /flectonepulse reload (ReloadEvent START..END);
+        // shut down fully on server shutdown or standalone AddonRegistry.unregister().
+        if (net.flectone.pulse.FlectonePulseAPI.isDisabling() || !pulseReloadInProgress) {
             shutdownFully();
         }
     }
@@ -309,6 +341,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         unregisterAddonConfigs();
         activeCommandRegistry = null;
         activeFPlayerService = null;
+        activePulseSocialService = null;
         activePermissionChecker = null;
     }
 
@@ -394,5 +427,26 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         FileFacade fileFacade = pulse.get(FileFacade.class);
         Path pulseRoot = pathProvider.get(fileFacade.config()).getParent();
         return pulseRoot.resolve(AddonInitializer.ADDONS_FOLDER).resolve(ADDON_KEY);
+    }
+
+    /** Public listener so FlectonePulse's reflective {@code @Pulse} dispatcher can track reload boundaries. */
+    public static final class ReloadTracker implements PulseListener {
+        private final WeakReference<FlectoneSocialAddon> ref;
+
+        ReloadTracker(FlectoneSocialAddon addon) {
+            this.ref = new WeakReference<>(addon);
+        }
+
+        @Pulse(priority = Event.Priority.LOW)
+        public Event onReload(ReloadEvent event) {
+            FlectoneSocialAddon addon = ref.get();
+            if (addon == null) return event;
+            if (event.type() == ReloadEvent.Type.START) {
+                addon.pulseReloadInProgress = true;
+            } else if (event.type() == ReloadEvent.Type.END) {
+                addon.pulseReloadInProgress = false;
+            }
+            return event;
+        }
     }
 }

@@ -222,7 +222,7 @@ public final class SocialChatDispatcher {
                 receivers.add(member);
             }
         }
-        sender.sendChat(senderPlayer, receivers, PulseChatRegistrar.CHAT_PARTY,
+        sender.sendChat(senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_PARTY,
                 Map.of("sender", senderName, "party", party.name()), message);
         return receivers;
     }
@@ -230,7 +230,7 @@ public final class SocialChatDispatcher {
     private Set<FPlayer> deliverFriendChatLocal(UUID senderUuid, FPlayer senderPlayer, String senderName, String message) {
         FPlayerService players = this.fPlayerService;
         if (players == null) return Set.of();
-        Set<UUID> friendUuids = core.friends().getFriendUuids(senderUuid);
+        Set<UUID> friendUuids = core.friends().getCachedFriendUuids(senderUuid);
         Set<FPlayer> receivers = new LinkedHashSet<>();
         if (senderPlayer != null && !senderPlayer.isUnknown() && senderPlayer.isOnline()) {
             receivers.add(senderPlayer);
@@ -241,7 +241,7 @@ public final class SocialChatDispatcher {
                 receivers.add(friend);
             }
         }
-        sender.sendChat(senderPlayer, receivers, PulseChatRegistrar.CHAT_FRIENDS,
+        sender.sendChat(senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_FRIENDS,
                 Map.of("sender", senderName), message);
         return receivers;
     }
@@ -256,7 +256,7 @@ public final class SocialChatDispatcher {
                 receivers.add(member);
             }
         }
-        sender.sendChat(senderPlayer, receivers, PulseChatRegistrar.CHAT_CHANNEL,
+        sender.sendChat(senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_CHANNEL,
                 Map.of("sender", senderName, "channel", channel.name(), "tag", channel.tag()), message);
         return receivers;
     }
@@ -268,11 +268,14 @@ public final class SocialChatDispatcher {
         SocialService pulseSocial = this.pulseSocialService;
         boolean respectVanish = core.featureConfig().respectVanish();
 
-        Set<UUID> friends = core.friends().getFriendUuids(playerUuid);
+        Set<UUID> friends = core.friends().getCachedFriendUuids(playerUuid);
         for (UUID friendUuid : friends) {
             FPlayer friend = players.getFPlayer(friendUuid);
             if (friend.isUnknown() || !friend.isOnline()) continue;
-            if (!core.friends().getSettings(friendUuid, friend.name()).friendNotifyEnabled()) continue;
+            boolean notifyEnabled = core.friends().getCachedSettings(friendUuid)
+                    .map(s -> s.friendNotifyEnabled())
+                    .orElse(true);
+            if (!notifyEnabled) continue;
             if (respectVanish && targetVanished) {
                 if (pulseSocial == null || targetPlayer == null || !pulseSocial.canSeeVanished(targetPlayer, friend, true)) {
                     continue;
