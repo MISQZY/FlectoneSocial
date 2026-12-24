@@ -21,6 +21,7 @@ public final class SyncMessageCodec {
 
     public static final String PACKET_HEADER = "FSOCIAL_V1";
     private static final int PROTOCOL_VERSION = 1;
+    static final int MAX_PARTY_MEMBERS = 4096;
 
     private static final byte TYPE_FRIEND_REQUEST = 1;
     private static final byte TYPE_FRIEND_ACCEPTED = 2;
@@ -162,7 +163,10 @@ public final class SyncMessageCodec {
                     boolean open = in.readBoolean();
                     long created = in.readLong();
                     int count = in.readInt();
-                    Map<UUID, PartyMember> members = new LinkedHashMap<>(Math.max(count, 0));
+                    if (count < 0 || count > MAX_PARTY_MEMBERS) {
+                        throw new IOException("Invalid party member count in sync packet: " + count);
+                    }
+                    Map<UUID, PartyMember> members = new LinkedHashMap<>(count);
                     for (int i = 0; i < count; i++) {
                         UUID mUuid = readUuid(in);
                         String mName = in.readUTF();

@@ -5,6 +5,10 @@ import org.misqzy.flectonesocial.common.domain.Party;
 import org.misqzy.flectonesocial.common.domain.PartyMember;
 import org.misqzy.flectonesocial.common.domain.PartyRole;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -13,24 +17,57 @@ import static org.junit.jupiter.api.Assertions.*;
 class SyncMessageCodecTest {
 
     @Test
-    void roundTripsPartyUpdatedAndChats() throws Exception {
-        UUID leader = UUID.randomUUID();
-        UUID member = UUID.randomUUID();
-        Party party = new Party(UUID.randomUUID(), "Raid Squad", leader, false, 123456L, Map.of(
-                leader, new PartyMember(leader, "Alice", PartyRole.LEADER, 123456L),
-                member, new PartyMember(member, "Bob", PartyRole.MEMBER, 123457L)
+    void roundTripsAllTwelveSyncMessageTypes() throws Exception {
+        UUID a = UUID.randomUUID();
+        UUID b = UUID.randomUUID();
+        UUID id = UUID.randomUUID();
+        Party party = new Party(id, "Raid Squad", a, true, 123456L, Map.of(
+                a, new PartyMember(a, "Alice", PartyRole.LEADER, 123456L),
+                b, new PartyMember(b, "Bob", PartyRole.MEMBER, 123457L)
         ));
 
-        SyncMessage original = new SyncMessage.PartyUpdated("survival-1", party);
-        byte[] bytes = SyncMessageCodec.encode(original);
-        SyncMessage decoded = SyncMessageCodec.decode(bytes);
-        assertEquals(original, decoded);
+        List<SyncMessage> all = List.of(
+                new SyncMessage.FriendRequestSent("srv-1", a, "Alice", b, "Bob", 99999L),
+                new SyncMessage.FriendAccepted("srv-1", b, "Bob", a, 88888L),
+                new SyncMessage.FriendRemoved("srv-1", a, b),
+                new SyncMessage.FriendPresence("srv-1", a, "Alice", true),
+                new SyncMessage.FriendChat("srv-1", a, "Alice", "hi friends"),
+                new SyncMessage.PartyUpdated("srv-1", party),
+                new SyncMessage.PartyDisbanded("srv-1", id, a),
+                new SyncMessage.PartyInviteSent("srv-1", id, a, "Alice", b, 77777L),
+                new SyncMessage.PartyChat("srv-1", id, a, "Alice", "go go go"),
+                new SyncMessage.ChannelInvalidated("srv-1", "trade", false),
+                new SyncMessage.ChannelInviteSent("srv-1", id, "Secret", a, "Alice", b, 66666L),
+                new SyncMessage.ChannelChat("srv-1", "Trade", "TRD", a, "Alice", "WTB beacon")
+        );
 
-        SyncMessage chat = new SyncMessage.ChannelChat("lobby-1", "Trade", "TRD", leader, "Alice", "WTB beacon");
-        assertEquals(chat, SyncMessageCodec.decode(SyncMessageCodec.encode(chat)));
+        for (SyncMessage original : all) {
+            byte[] bytes = SyncMessageCodec.encode(original);
+            SyncMessage decoded = SyncMessageCodec.decode(bytes);
+            assertEquals(original, decoded, "Round-trip failed for " + original.getClass().getSimpleName());
+        }
+    }
 
-        SyncMessage invite = new SyncMessage.ChannelInviteSent("lobby-1", UUID.randomUUID(), "Secret", leader, "Alice", member, 999999L);
-        assertEquals(invite, SyncMessageCodec.decode(SyncMessageCodec.encode(invite)));
+    @Test
+    void rejectsOversizedOrNegativePartyMemberCount() throws Exception {
+        for (int badCount : new int[]{-1, SyncMessageCodec.MAX_PARTY_MEMBERS + 1, Integer.MAX_VALUE}) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(baos)) {
+                out.writeUTF(SyncMessageCodec.PACKET_HEADER);
+                out.writeByte(1);
+                out.writeUTF("srv-bad");
+                out.writeByte(6); // TYPE_PARTY_UPDATED
+                out.writeLong(1L);
+                out.writeLong(2L);
+                out.writeUTF("BadParty");
+                out.writeLong(3L);
+                out.writeLong(4L);
+                out.writeBoolean(false);
+                out.writeLong(100L);
+                out.writeInt(badCount);
+            }
+            assertThrows(IOException.class, () -> SyncMessageCodec.decode(baos.toByteArray()));
+        }
     }
 
     @Test
