@@ -222,7 +222,7 @@ FlectoneSocial/
 └── minecraft/bukkit/  # Bukkit/Paper/Folia-обёртка (EarlyInitListener, LifecycleHook, PlaceholderAPI, LuckPerms resolver, Bukkit API/Events)
 ```
 
-Требуется Java 21 и `net.flectone.pulse:api:1.16.0` (из `mavenLocal()` до публикации 1.16.0 в Maven Central):
+Требуется Java 21 (`net.flectone.pulse:api:1.16.0` автоматически подтягивается из Maven Central):
 
 ```bash
 ./gradlew check assemble
