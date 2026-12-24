@@ -8,6 +8,7 @@ public record SocialLocalization(
         String noPermission,
         String playerNotFound,
         String featureDisabled,
+        String storageError,
         String reloaded,
         String chatModeSet,
         String settingUpdated,

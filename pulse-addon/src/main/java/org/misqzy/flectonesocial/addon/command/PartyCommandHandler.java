@@ -1,0 +1,362 @@
+package org.misqzy.flectonesocial.addon.command;
+
+import net.flectone.pulse.library.adventure.text.minimessage.tag.resolver.TagResolver;
+import net.flectone.pulse.model.entity.FPlayer;
+import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
+import org.misqzy.flectonesocial.addon.bridge.PulseMessageSender;
+import org.misqzy.flectonesocial.addon.config.SocialLocalization;
+import org.misqzy.flectonesocial.common.domain.ChatMode;
+import org.misqzy.flectonesocial.common.domain.Party;
+import org.misqzy.flectonesocial.common.domain.PartyMember;
+import org.misqzy.flectonesocial.common.domain.PartyRole;
+import org.misqzy.flectonesocial.common.domain.SocialSettings;
+import org.misqzy.flectonesocial.common.service.PartyService;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * Handles all {@code /party} subcommands (asynchronously whenever settings/storage may be touched).
+ */
+final class PartyCommandHandler {
+
+    private final SocialCommandSupport support;
+
+    PartyCommandHandler(SocialCommandSupport support) {
+        this.support = support;
+    }
+
+    void dispatch(FPlayer actor, String root, String rawAction, String arg1, String rest) {
+        String action = SocialCommandSupport.lower(rawAction);
+        Optional<Integer> directPage = SocialCommandSupport.parsePositiveInt(action);
+        if (directPage.isPresent()) {
+            handleList(actor, root, directPage.get());
+            return;
+        }
+        switch (action) {
+            case "create" -> handleCreate(actor, SocialCommandSupport.joinArgs(arg1, rest));
+            case "invite" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " invite", root + " invite <player>");
+                else handleInvite(actor, arg1);
+            }
+            case "accept" -> handleAccept(actor, arg1);
+            case "open" -> handleOpen(actor);
+            case "join" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " join", root + " join <leader>");
+                else handleJoin(actor, arg1);
+            }
+            case "leave" -> handleLeave(actor);
+            case "kick" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " kick", root + " kick <player>");
+                else handleKick(actor, arg1);
+            }
+            case "promote" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " promote", root + " promote <player>");
+                else handleRole(actor, arg1, PartyRole.MODERATOR);
+            }
+            case "demote" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " demote", root + " demote <player>");
+                else handleRole(actor, arg1, PartyRole.MEMBER);
+            }
+            case "transfer" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " transfer", root + " transfer <player>");
+                else handleTransfer(actor, arg1);
+            }
+            case "disband" -> handleDisband(actor);
+            case "list" -> handleList(actor, root, SocialCommandSupport.parsePageOrInvalid(arg1));
+            case "chat" -> handleChat(actor, SocialCommandSupport.joinArgs(arg1, rest));
+            default -> support.sendUsage(actor, root, root + " <create|invite|accept|open|join|leave|kick|promote|demote|transfer|disband|list|chat>");
+        }
+    }
+
+    private void handleCreate(FPlayer actor, String name) {
+        if (actor.isConsole()) return;
+        String resolvedName = (name == null || name.isBlank()) ? support.defaultPartyName(actor) : name;
+        var res = support.core.parties().createParty(actor.uuid(), actor.name(), resolvedName);
+        switch (res.status()) {
+            case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.party().created(), Map.of("party", res.party().name()));
+            case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
+            case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+            default -> {}
+        }
+    }
+
+    private void handleInvite(FPlayer actor, String targetName) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            FPlayer target = support.resolvePlayer(targetName);
+            if (target == null || !target.isOnline()) {
+                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                return;
+            }
+            var res = support.core.parties().invite(actor.uuid(), actor.name(), target.uuid(), target.name(), support.defaultPartyName(actor));
+            switch (res.status()) {
+                case SUCCESS -> {
+                    support.sender.sendSystem(actor, loc -> loc.party().invited(), Map.of("target", target.name()));
+                    support.sender.sendNotify(target, loc -> loc.party().inviteReceived(), Map.of("sender", actor.name()));
+                }
+                case TARGET_ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().targetInParty(), Map.of("target", target.name()));
+                case TARGET_INVITES_DISABLED -> support.sender.sendSystem(actor, loc -> loc.party().invitesDisabled(), Map.of("target", target.name()));
+                case PARTY_FULL -> support.sender.sendSystem(actor, loc -> loc.party().partyFull(), Map.of());
+                case SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.friend().selfError(), Map.of());
+                case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                default -> {}
+            }
+        });
+    }
+
+    private void handleAccept(FPlayer actor, String inviterName) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            UUID inviterUuid = inviterName == null ? null : support.resolveUuid(inviterName).orElse(null);
+            var res = support.core.parties().acceptInvite(actor.uuid(), actor.name(), inviterUuid);
+            switch (res.status()) {
+                case SUCCESS -> support.notifyParty(res.party(), loc -> loc.party().joined(), Map.of("player", actor.name()));
+                case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
+                case PARTY_FULL -> support.sender.sendSystem(actor, loc -> loc.party().partyFull(), Map.of());
+                case INVITE_NOT_FOUND, PARTY_NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.party().inviteNotFound(), Map.of());
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                default -> {}
+            }
+        });
+    }
+
+    private void handleOpen(FPlayer actor) {
+        if (actor.isConsole()) return;
+        var res = support.core.parties().toggleOpen(actor.uuid());
+        switch (res.status()) {
+            case SUCCESS -> {
+                if (res.party().open()) {
+                    support.notifyParty(res.party(), loc -> loc.party().opened(), Map.of("leader", actor.name()));
+                } else {
+                    support.notifyParty(res.party(), loc -> loc.party().closed(), Map.of());
+                }
+            }
+            case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+            case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+            case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+            default -> {}
+        }
+    }
+
+    private void handleJoin(FPlayer actor, String leaderName) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            UUID leaderUuid = support.resolveUuid(leaderName).orElse(null);
+            if (leaderUuid == null) {
+                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", leaderName));
+                return;
+            }
+            var res = support.core.parties().joinOpenParty(actor.uuid(), actor.name(), leaderUuid);
+            switch (res.status()) {
+                case SUCCESS -> support.notifyParty(res.party(), loc -> loc.party().joined(), Map.of("player", actor.name()));
+                case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
+                case PARTY_NOT_OPEN -> support.sender.sendSystem(actor, loc -> loc.party().notOpen(), Map.of());
+                case PARTY_FULL -> support.sender.sendSystem(actor, loc -> loc.party().partyFull(), Map.of());
+                case PARTY_NOT_FOUND -> support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", leaderName));
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                default -> {}
+            }
+        });
+    }
+
+    private void handleLeave(FPlayer actor) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            Optional<Party> beforeOpt = support.core.parties().getPartyOf(actor.uuid());
+            boolean wasLeader = beforeOpt.map(p -> p.isLeader(actor.uuid())).orElse(false);
+
+            var res = support.core.parties().leave(actor.uuid());
+            if (res.status() == PartyService.Status.NOT_IN_PARTY) {
+                support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+                return;
+            }
+            support.clearPulseChatIf(actor, PulseChatRegistrar.CHAT_PARTY);
+            support.sender.sendSystem(actor, loc -> loc.party().left(), Map.of("player", actor.name()));
+            if (res.party() != null && res.party().size() > 0 && !res.party().isMember(actor.uuid())) {
+                support.notifyParty(res.party(), loc -> loc.party().left(), Map.of("player", actor.name()));
+                if (wasLeader) {
+                    String newLeaderName = res.party().leader()
+                            .map(PartyMember::name)
+                            .orElseGet(() -> support.core.friends().resolveName(res.party().leaderUuid()));
+                    support.notifyParty(res.party(), loc -> loc.party().leaderTransferred(),
+                            Map.of("target", newLeaderName));
+                }
+            }
+        });
+    }
+
+    private void handleKick(FPlayer actor, String targetName) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
+            if (targetUuid == null) {
+                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                return;
+            }
+            var res = support.core.parties().kick(actor.uuid(), targetUuid);
+            String resolvedName = support.core.friends().resolveName(targetUuid);
+            switch (res.status()) {
+                case SUCCESS -> {
+                    FPlayer kicked = support.fPlayerService.getFPlayer(targetUuid);
+                    if (!kicked.isUnknown()) {
+                        support.clearPulseChatIf(kicked, PulseChatRegistrar.CHAT_PARTY);
+                    }
+                    support.notifyParty(res.party(), loc -> loc.party().kicked(), Map.of("target", resolvedName));
+                    if (!kicked.isUnknown() && kicked.isOnline()) {
+                        support.sender.sendNotify(kicked, loc -> loc.party().kicked(), Map.of("target", kicked.name()));
+                    }
+                }
+                case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+                case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                case SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.friend().selfError(), Map.of());
+                case TARGET_NOT_IN_PARTY -> support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                default -> {}
+            }
+        });
+    }
+
+    private void handleTransfer(FPlayer actor, String targetName) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
+            if (targetUuid == null) {
+                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                return;
+            }
+            var res = support.core.parties().transferLeader(actor.uuid(), targetUuid);
+            if (res.status() == PartyService.Status.SUCCESS) {
+                String resolvedName = support.core.friends().resolveName(targetUuid);
+                support.notifyParty(res.party(), loc -> loc.party().leaderTransferred(), Map.of("target", resolvedName));
+            } else if (res.status() == PartyService.Status.NOT_IN_PARTY) {
+                support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+            } else if (res.status() == PartyService.Status.TARGET_NOT_IN_PARTY) {
+                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+            } else {
+                support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+            }
+        });
+    }
+
+    private void handleRole(FPlayer actor, String targetName, PartyRole newRole) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
+            if (targetUuid == null) {
+                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                return;
+            }
+            var res = support.core.parties().setMemberRole(actor.uuid(), targetUuid, newRole);
+            switch (res.status()) {
+                case SUCCESS -> support.notifyParty(res.party(),
+                        newRole == PartyRole.MODERATOR ? loc -> loc.party().promoted() : loc -> loc.party().demoted(),
+                        Map.of("target", support.core.friends().resolveName(targetUuid)));
+                case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+                case TARGET_NOT_IN_PARTY -> support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                case INVALID_ROLE_CHANGE, SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.party().invalidRoleChange(), Map.of());
+                case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                default -> {}
+            }
+        });
+    }
+
+    private void handleDisband(FPlayer actor) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            var res = support.core.parties().disband(actor.uuid());
+            if (res.status() == PartyService.Status.SUCCESS) {
+                for (PartyMember member : res.party().memberList()) {
+                    FPlayer fp = support.fPlayerService.getFPlayer(member.uuid());
+                    if (!fp.isUnknown()) support.clearPulseChatIf(fp, PulseChatRegistrar.CHAT_PARTY);
+                }
+                support.notifyParty(res.party(), loc -> loc.party().disbanded(), Map.of());
+            } else if (res.status() == PartyService.Status.NOT_IN_PARTY) {
+                support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+            } else {
+                support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+            }
+        });
+    }
+
+    private void handleList(FPlayer actor, String root, int page) {
+        if (actor.isConsole()) return;
+        Optional<Party> partyOpt = support.core.parties().getPartyOf(actor.uuid());
+        if (partyOpt.isEmpty()) {
+            support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+            return;
+        }
+        Party p = partyOpt.get();
+        List<PartyMember> members = new ArrayList<>(p.memberList());
+        int perPage = support.commandConfig.get().safeParty().safePerPage();
+        int countPage = Math.max(1, (int) Math.ceil((double) members.size() / perPage));
+        if (page < 1 || page > countPage) {
+            support.sender.sendSystem(actor, SocialLocalization::nullPage, Map.of());
+            return;
+        }
+
+        SocialLocalization loc = support.sender.localization(actor);
+        int max = support.core.limitResolver().maxPartySize(p.leaderUuid(), support.core.featureConfig().maxPartySize());
+        String maxLabel = max <= 0 ? "∞" : String.valueOf(max);
+        String openTag = p.open() ? loc.labels().partyOpenTag() : "";
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(PulseMessageSender.applyPlaceholders(
+                loc.party().listHeader(),
+                Map.of("party", p.name(), "size", String.valueOf(p.size()), "max", maxLabel),
+                Map.of("open_tag", openTag)
+        )).append("<br>");
+
+        boolean viewerIsLeader = p.isLeader(actor.uuid());
+        List<PartyMember> slice = members.subList((page - 1) * perPage, Math.min(members.size(), page * perPage));
+        TagResolver resolvers = TagResolver.empty();
+
+        for (int i = 0; i < slice.size(); i++) {
+            PartyMember member = slice.get(i);
+            FPlayer fp = support.fPlayerService.getFPlayer(member.uuid());
+            boolean isOnline = !fp.isUnknown() && fp.isOnline();
+            String statusSymbol = isOnline ? loc.labels().onlineSymbol() : loc.labels().offlineSymbol();
+            String roleText = SocialCommandSupport.formatPartyRole(loc, member.role());
+
+            String template;
+            if (viewerIsLeader && !member.uuid().equals(actor.uuid())) {
+                template = member.role() == PartyRole.MODERATOR
+                        ? loc.party().listLineLeaderDemote()
+                        : loc.party().listLineLeaderPromote();
+            } else {
+                template = loc.party().listLine();
+            }
+
+            String line = PulseMessageSender.applyPlaceholders(
+                    template,
+                    Map.of("name", member.name()),
+                    Map.of("status", statusSymbol, "role", roleText)
+            ).replace("<target", "<target_" + i);
+            sb.append(line).append("<br>");
+            resolvers = TagResolver.resolver(resolvers, support.targetTagFor(actor, i, member.uuid(), member.name()));
+        }
+
+        sb.append(SocialCommandSupport.formatFooter(loc.party().listFooter(), "/" + root + " list", page, countPage));
+        support.sender.sendFormatted(actor, sb.toString(), resolvers);
+    }
+
+    private void handleChat(FPlayer actor, String message) {
+        if (actor.isConsole()) return;
+        if (message == null || message.isBlank()) {
+            support.runAsync(() -> {
+                SocialSettings s = support.core.friends().getSettings(actor.uuid(), actor.name());
+                boolean alreadyParty = support.isPulseChatActive(actor, PulseChatRegistrar.CHAT_PARTY, s.chatMode() == ChatMode.PARTY);
+                ChatMode next = alreadyParty ? ChatMode.DEFAULT : ChatMode.PARTY;
+                support.setPulseChatMode(actor, next, s.activeChannelName());
+                SocialLocalization loc = support.sender.localization(actor);
+                support.sender.sendSystem(actor, SocialLocalization::chatModeSet,
+                        Map.of("mode", SocialCommandSupport.formatChatMode(loc, next, s.activeChannelName())));
+            });
+            return;
+        }
+        support.chatDispatcher.sendPartyChat(actor, message);
+    }
+}
