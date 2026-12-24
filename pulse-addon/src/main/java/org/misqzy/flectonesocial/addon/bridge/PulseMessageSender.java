@@ -53,6 +53,7 @@ public final class PulseMessageSender {
             MessageFlag.INVISIBLE_NAME_DETECTION,
             MessageFlag.VIOLATION_PROCESSING,
             MessageFlag.SWEAR_MODULE,
+            MessageFlag.SPAM_MODULE,
             MessageFlag.CAPS_MODULE,
             MessageFlag.FLOOD_MODULE,
             MessageFlag.FIXATION_MODULE,
