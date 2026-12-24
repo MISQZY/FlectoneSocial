@@ -1,0 +1,5 @@
+enable: true
+destination:
+  type: "CHAT"
+notify_destination:
+  type: "CHAT"

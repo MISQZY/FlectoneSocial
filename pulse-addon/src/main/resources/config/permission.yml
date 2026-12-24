@@ -1,0 +1,15 @@
+friend:
+  name: "flectonesocial.friend"
+  type: "TRUE"
+party:
+  name: "flectonesocial.party"
+  type: "TRUE"
+channel:
+  name: "flectonesocial.channel"
+  type: "TRUE"
+channel_create:
+  name: "flectonesocial.channel.create"
+  type: "TRUE"
+admin:
+  name: "flectonesocial.admin"
+  type: "OP"

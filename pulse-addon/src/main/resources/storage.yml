@@ -1,0 +1,23 @@
+# FlectoneSocial storage configuration (lives in addons/flectonesocial/storage.yml or plugin data folder)
+storage:
+  # Supported backends: H2, MYSQL, MARIADB
+  type: H2
+
+  h2:
+    file-name: flectonesocial
+
+  database:
+    host: 127.0.0.1
+    port: 3306
+    name: flectonesocial
+    username: root
+    password: ""
+    table-prefix: "fs_"
+    params: ""
+
+  pool:
+    maximum-pool-size: 8
+    minimum-idle: 2
+    connection-timeout-ms: 10000
+    idle-timeout-ms: 600000
+    max-lifetime-ms: 1800000

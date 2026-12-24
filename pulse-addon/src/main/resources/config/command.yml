@@ -1,0 +1,24 @@
+enable: true
+friend_aliases:
+  - "friend"
+  - "friends"
+  - "f"
+friend_chat_aliases:
+  - "fc"
+  - "fchat"
+party_aliases:
+  - "party"
+  - "p"
+party_chat_aliases:
+  - "pc"
+  - "pchat"
+channel_aliases:
+  - "channel"
+  - "ch"
+  - "room"
+channel_chat_aliases:
+  - "cc"
+  - "cchat"
+admin_aliases:
+  - "flectonesocial"
+  - "fsocial"

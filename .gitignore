@@ -1,0 +1,46 @@
+# AI assistant instructions/config - never checked into this repo.
+.claude/
+CLAUDE.md
+.cursor/
+.cursorrules
+.cursorignore
+.windsurfrules
+.aider*
+AGENTS.md
+.github/copilot-instructions.md
+.copilot/
+docs/
+
+# Gradle
+.gradle/
+build/
+
+# Never commit binary jars (the build resolves everything from Maven; FlectonePulse's
+# API comes from Maven Central, see flectonePulseVersion in gradle.properties).
+# Re-include the Gradle wrapper jar AFTER *.jar so `./gradlew` works on fresh clones.
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# IntelliJ IDEA
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# Eclipse
+.project
+.classpath
+.settings/
+bin/
+
+# VS Code
+.vscode/
+
+# OS cruft
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log

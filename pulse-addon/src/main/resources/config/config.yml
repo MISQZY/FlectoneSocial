@@ -1,0 +1,33 @@
+enable: true
+proxy_sync: true
+moderation:
+  respect_mutes: true
+  respect_ignores: true
+  respect_vanish: true
+  spy_social_chat: true
+limits:
+  # Checked via flectonesocial.friends.limit.<N> / .unlimited (Bukkit also detects arbitrary LuckPerms numbers)
+  friends_tiers: [10, 25, 50, 75, 100, 150, 200, 300, 500]
+  # Checked via flectonesocial.party.size.<N> / .unlimited
+  party_size_tiers: [4, 6, 8, 10, 12, 16, 20, 32]
+  # Checked via flectonesocial.channels.limit.<N> / .unlimited
+  channels_tiers: [1, 2, 3, 5, 10, 15, 25]
+friends:
+  enable: true
+  max_friends: 50
+  request_expire_seconds: 120
+  join_quit_notify: true
+  chat_trigger: "@f"
+parties:
+  enable: true
+  max_size: 8
+  invite_expire_seconds: 60
+  disband_empty_seconds: 120
+  chat_trigger: "@p"
+channels:
+  enable: true
+  max_per_player: 3
+  max_members: 50
+  max_name_length: 20
+  max_tag_length: 8
+  chat_trigger: "#"
