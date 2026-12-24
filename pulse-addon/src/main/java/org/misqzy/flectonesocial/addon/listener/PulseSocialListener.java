@@ -46,6 +46,7 @@ public final class PulseSocialListener implements PulseListener {
     private final FPlayerService fPlayerService;
     private final SocialService pulseSocialService;
     private final MessagePipeline pipeline;
+    private volatile boolean active = true;
 
     public PulseSocialListener(SocialCore core, SocialChatDispatcher chatDispatcher,
                                FPlayerService fPlayerService, SocialService pulseSocialService,
@@ -57,8 +58,13 @@ public final class PulseSocialListener implements PulseListener {
         this.pipeline = pipeline;
     }
 
+    public void deactivate() {
+        this.active = false;
+    }
+
     @Pulse
     public Event onPlayerJoin(PlayerJoinEvent event) {
+        if (!active) return event;
         FPlayer player = event.player();
         if (player == null || player.isUnknown() || player.isConsole()) return event;
 
@@ -72,6 +78,7 @@ public final class PulseSocialListener implements PulseListener {
 
     @Pulse
     public Event onPlayerQuit(PlayerQuitEvent event) {
+        if (!active) return event;
         FPlayer player = event.player();
         if (player == null || player.isUnknown() || player.isConsole()) return event;
 
@@ -86,7 +93,7 @@ public final class PulseSocialListener implements PulseListener {
 
     @Pulse(priority = Event.Priority.LOW)
     public Event onMessagePrepare(MessagePrepareEvent event) {
-        if (event.cancelled()) return event;
+        if (!active || event.cancelled()) return event;
         if (event.moduleName() != ModuleName.MESSAGE_CHAT) return event;
 
         MessageContext ctx = event.messageContext();
@@ -119,7 +126,7 @@ public final class PulseSocialListener implements PulseListener {
 
     @Pulse
     public Event onMessageFormatting(MessageFormattingEvent event) {
-        if (event.cancelled()) return event;
+        if (!active || event.cancelled()) return event;
         MessageContext ctx = event.context();
         FEntity senderEntity = ctx.sender();
         if (!(senderEntity instanceof FPlayer sender) || sender.isUnknown() || sender.isConsole()) {

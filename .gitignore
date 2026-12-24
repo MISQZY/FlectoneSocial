@@ -14,6 +14,7 @@ docs/
 # Gradle
 .gradle/
 build/
+test-server/
 
 # Never commit binary jars (the build resolves everything from Maven; FlectonePulse's
 # API comes from Maven Central, see flectonePulseVersion in gradle.properties).

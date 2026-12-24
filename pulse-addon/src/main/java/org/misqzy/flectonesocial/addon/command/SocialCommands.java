@@ -45,11 +45,24 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Registers all FlectoneSocial commands with context-aware Cloud tab-completion directly
- * through FlectonePulse's {@link CommandRegistry} so commands work uniformly across Paper,
- * Spigot, Folia, Fabric, NeoForge, Sponge, and Hytale.
+ * Registers all FlectoneSocial commands directly through FlectonePulse's {@link CommandRegistry}
+ * using FlectonePulse's single-command-per-root Cloud pattern (matching {@code FlectonepulseModuleImpl}),
+ * because {@code CommandRegistryImpl#registerCommand} skips duplicate root names.
  */
 public final class SocialCommands {
+
+    private static final List<String> FRIEND_ACTIONS = List.of(
+            "add", "accept", "deny", "remove", "list", "requests", "toggle", "chat"
+    );
+    private static final List<String> PARTY_ACTIONS = List.of(
+            "create", "invite", "accept", "open", "join", "leave", "kick",
+            "promote", "demote", "transfer", "disband", "list", "chat"
+    );
+    private static final List<String> CHANNEL_ACTIONS = List.of(
+            "create", "join", "leave", "delete", "invite", "kick", "mute",
+            "promote", "demote", "transfer", "visibility", "password", "info", "list", "chat"
+    );
+    private static final List<String> ADMIN_ACTIONS = List.of("reload", "status");
 
     private final SocialCore core;
     private final PulseMessageSender sender;
@@ -99,172 +112,7 @@ public final class SocialCommands {
         registeredRoots.clear();
     }
 
-    // --- Cloud Suggestion Providers ---
-
-    private SuggestionProvider<FPlayer> onlinePlayerSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            String prefix = prefixOf(input.lastRemainingToken());
-            List<String> out = new ArrayList<>();
-            for (FPlayer fp : fPlayerService.getOnlineFPlayers()) {
-                if (fp.isUnknown() || fp.isConsole() || fp.uuid().equals(actor.uuid())) continue;
-                if (!canSee(actor, fp)) continue;
-                String name = fp.name();
-                if (name != null && matches(name, prefix)) out.add(name);
-            }
-            return out;
-        });
-    }
-
-    private SuggestionProvider<FPlayer> incomingFriendRequestSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            return core.friends().getIncomingRequests(actor.uuid()).stream()
-                    .map(FriendRequest::senderName)
-                    .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
-                    .toList();
-        });
-    }
-
-    private SuggestionProvider<FPlayer> friendSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            List<String> out = new ArrayList<>();
-            for (UUID friendId : core.friends().getFriendUuids(actor.uuid())) {
-                FPlayer fp = fPlayerService.getFPlayer(friendId);
-                String name = (!fp.isUnknown() && fp.name() != null) ? fp.name() : core.friends().resolveName(friendId);
-                if (matches(name, prefix)) out.add(name);
-            }
-            return out;
-        });
-    }
-
-    private SuggestionProvider<FPlayer> friendToggleOptionSuggestions() {
-        return SuggestionProvider.suggestingStrings("requests", "notify", "party");
-    }
-
-    private SuggestionProvider<FPlayer> partyInviterSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            return core.parties().getInvitesFor(actor.uuid()).stream()
-                    .map(PartyInvite::inviterName)
-                    .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
-                    .toList();
-        });
-    }
-
-    private SuggestionProvider<FPlayer> openPartyLeaderSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            List<String> out = new ArrayList<>();
-            for (Party party : core.parties().getOpenParties()) {
-                if (party.isMember(actor.uuid())) continue;
-                String leaderName = party.leader().map(PartyMember::name).orElse(null);
-                if (leaderName != null && !leaderName.isBlank() && matches(leaderName, prefix)) {
-                    out.add(leaderName);
-                }
-            }
-            return out;
-        });
-    }
-
-    private SuggestionProvider<FPlayer> partyMemberSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            return core.parties().getPartyOf(actor.uuid())
-                    .map(party -> party.memberList().stream()
-                            .filter(m -> !m.uuid().equals(actor.uuid()))
-                            .map(PartyMember::name)
-                            .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
-                            .toList())
-                    .orElse(List.of());
-        });
-    }
-
-    private SuggestionProvider<FPlayer> joinableChannelSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            Set<String> names = new LinkedHashSet<>();
-            for (CustomChannel ch : core.channels().getPublicChannels()) {
-                if (!ch.isMember(actor.uuid()) && matches(ch.name(), prefix)) {
-                    names.add(ch.name());
-                }
-            }
-            for (ChannelInvite inv : core.channels().getInvitesFor(actor.uuid())) {
-                if (matches(inv.channelName(), prefix)) {
-                    names.add(inv.channelName());
-                }
-            }
-            return List.copyOf(names);
-        });
-    }
-
-    private SuggestionProvider<FPlayer> joinedChannelSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            return core.channels().getChannelsOf(actor.uuid()).stream()
-                    .map(CustomChannel::name)
-                    .filter(name -> matches(name, prefix))
-                    .toList();
-        });
-    }
-
-    private SuggestionProvider<FPlayer> moderatedChannelSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            boolean isAdmin = permissionChecker.check(actor, permissionConfig.get().safeAdmin());
-            Collection<CustomChannel> source = isAdmin
-                    ? core.channels().getAllChannels()
-                    : core.channels().getModeratedChannelsOf(actor.uuid());
-            return source.stream()
-                    .map(CustomChannel::name)
-                    .filter(name -> matches(name, prefix))
-                    .toList();
-        });
-    }
-
-    private SuggestionProvider<FPlayer> channelMemberSuggestions() {
-        return SuggestionProvider.blockingStrings((ctx, input) -> {
-            FPlayer actor = ctx.sender();
-            if (actor.isConsole()) return List.of();
-            String channelName = ctx.getOrDefault("name", null);
-            if (channelName == null || channelName.isBlank()) return List.of();
-            String prefix = prefixOf(input.lastRemainingToken());
-            return core.channels().getChannel(channelName)
-                    .map(ch -> ch.members().values().stream()
-                            .filter(m -> !m.uuid().equals(actor.uuid()))
-                            .map(ChannelMember::name)
-                            .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
-                            .toList())
-                    .orElse(List.of());
-        });
-    }
-
-    private static String prefixOf(String token) {
-        return token == null ? "" : token.toLowerCase(Locale.ROOT);
-    }
-
-    private static boolean matches(String candidate, String lowerPrefix) {
-        return lowerPrefix.isEmpty() || candidate.toLowerCase(Locale.ROOT).startsWith(lowerPrefix);
-    }
-
-    // --- Command Registration ---
+    // --- Command Registration (one Cloud command per root, matching FlectonePulse's CommandRegistryImpl) ---
 
     private void registerFriendCommands(CommandRegistry registry, List<String> aliases, List<String> chatAliases) {
         String root = aliases.getFirst();
@@ -273,42 +121,15 @@ public final class SocialCommands {
         registeredRoots.add(root);
 
         register(registry, m -> base(m, root, extra, perm)
-                .literal("add")
-                .required("target", StringParser.stringParser(), onlinePlayerSuggestions())
-                .handler(ctx -> handleFriendAdd(ctx.sender(), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("accept")
-                .required("target", StringParser.stringParser(), incomingFriendRequestSuggestions())
-                .handler(ctx -> handleFriendAccept(ctx.sender(), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("deny")
-                .required("target", StringParser.stringParser(), incomingFriendRequestSuggestions())
-                .handler(ctx -> handleFriendDeny(ctx.sender(), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("remove")
-                .required("target", StringParser.stringParser(), friendSuggestions())
-                .handler(ctx -> handleFriendRemove(ctx.sender(), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("list")
-                .handler(ctx -> handleFriendList(ctx.sender())));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("requests")
-                .handler(ctx -> handleFriendRequests(ctx.sender())));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("toggle")
-                .required("option", StringParser.stringParser(), friendToggleOptionSuggestions())
-                .handler(ctx -> handleFriendToggle(ctx.sender(), ctx.get("option"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("chat")
-                .optional("message", StringParser.greedyStringParser())
-                .handler(ctx -> handleFriendChat(ctx.sender(), ctx.getOrDefault("message", null))));
+                .optional("action", StringParser.stringParser(), actionSuggestions(FRIEND_ACTIONS))
+                .optional("arg1", StringParser.stringParser(), friendArg1Suggestions())
+                .optional("rest", StringParser.greedyStringParser())
+                .handler(ctx -> dispatchFriend(
+                        ctx.sender(),
+                        ctx.getOrDefault("action", "list"),
+                        ctx.getOrDefault("arg1", null),
+                        ctx.getOrDefault("rest", null)
+                )));
 
         String fcRoot = chatAliases.getFirst();
         String[] fcExtra = chatAliases.subList(1, chatAliases.size()).toArray(String[]::new);
@@ -325,65 +146,15 @@ public final class SocialCommands {
         registeredRoots.add(root);
 
         register(registry, m -> base(m, root, extra, perm)
-                .literal("create")
-                .optional("name", StringParser.greedyStringParser())
-                .handler(ctx -> handlePartyCreate(ctx.sender(), ctx.getOrDefault("name", null))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("invite")
-                .required("target", StringParser.stringParser(), onlinePlayerSuggestions())
-                .handler(ctx -> handlePartyInvite(ctx.sender(), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("accept")
-                .optional("sender", StringParser.stringParser(), partyInviterSuggestions())
-                .handler(ctx -> handlePartyAccept(ctx.sender(), ctx.getOrDefault("sender", null))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("open")
-                .handler(ctx -> handlePartyOpen(ctx.sender())));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("join")
-                .required("leader", StringParser.stringParser(), openPartyLeaderSuggestions())
-                .handler(ctx -> handlePartyJoin(ctx.sender(), ctx.get("leader"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("leave")
-                .handler(ctx -> handlePartyLeave(ctx.sender())));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("kick")
-                .required("target", StringParser.stringParser(), partyMemberSuggestions())
-                .handler(ctx -> handlePartyKick(ctx.sender(), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("transfer")
-                .required("target", StringParser.stringParser(), partyMemberSuggestions())
-                .handler(ctx -> handlePartyTransfer(ctx.sender(), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("promote")
-                .required("target", StringParser.stringParser(), partyMemberSuggestions())
-                .handler(ctx -> handlePartyRole(ctx.sender(), ctx.get("target"), PartyRole.MODERATOR)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("demote")
-                .required("target", StringParser.stringParser(), partyMemberSuggestions())
-                .handler(ctx -> handlePartyRole(ctx.sender(), ctx.get("target"), PartyRole.MEMBER)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("disband")
-                .handler(ctx -> handlePartyDisband(ctx.sender())));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("list")
-                .handler(ctx -> handlePartyList(ctx.sender())));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("chat")
-                .optional("message", StringParser.greedyStringParser())
-                .handler(ctx -> handlePartyChat(ctx.sender(), ctx.getOrDefault("message", null))));
+                .optional("action", StringParser.stringParser(), actionSuggestions(PARTY_ACTIONS))
+                .optional("arg1", StringParser.stringParser(), partyArg1Suggestions())
+                .optional("rest", StringParser.greedyStringParser())
+                .handler(ctx -> dispatchParty(
+                        ctx.sender(),
+                        ctx.getOrDefault("action", "list"),
+                        ctx.getOrDefault("arg1", null),
+                        ctx.getOrDefault("rest", null)
+                )));
 
         String pcRoot = chatAliases.getFirst();
         String[] pcExtra = chatAliases.subList(1, chatAliases.size()).toArray(String[]::new);
@@ -397,94 +168,18 @@ public final class SocialCommands {
         String root = aliases.getFirst();
         String[] extra = aliases.subList(1, aliases.size()).toArray(String[]::new);
         String perm = permissionConfig.get().safeChannel().name();
-        String createPerm = permissionConfig.get().safeChannelCreate().name();
         registeredRoots.add(root);
 
-        register(registry, m -> base(m, root, extra, createPerm)
-                .literal("create")
-                .required("name", StringParser.stringParser())
-                .optional("tag", StringParser.stringParser())
-                .optional("password", StringParser.stringParser())
-                .handler(ctx -> handleChannelCreate(ctx.sender(),
-                        ctx.get("name"), ctx.getOrDefault("tag", null), ctx.getOrDefault("password", null))));
-
         register(registry, m -> base(m, root, extra, perm)
-                .literal("join")
-                .required("name", StringParser.stringParser(), joinableChannelSuggestions())
-                .optional("password", StringParser.stringParser())
-                .handler(ctx -> handleChannelJoin(ctx.sender(), ctx.get("name"), ctx.getOrDefault("password", null))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("leave")
-                .required("name", StringParser.stringParser(), joinedChannelSuggestions())
-                .handler(ctx -> handleChannelLeave(ctx.sender(), ctx.get("name"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("delete")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .handler(ctx -> handleChannelDelete(ctx.sender(), ctx.get("name"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("invite")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .required("target", StringParser.stringParser(), onlinePlayerSuggestions())
-                .handler(ctx -> handleChannelInvite(ctx.sender(), ctx.get("name"), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("kick")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .required("target", StringParser.stringParser(), channelMemberSuggestions())
-                .handler(ctx -> handleChannelKick(ctx.sender(), ctx.get("name"), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("mute")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .required("target", StringParser.stringParser(), channelMemberSuggestions())
-                .handler(ctx -> handleChannelMute(ctx.sender(), ctx.get("name"), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("visibility")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .handler(ctx -> handleChannelVisibility(ctx.sender(), ctx.get("name"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("promote")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .required("target", StringParser.stringParser(), channelMemberSuggestions())
-                .handler(ctx -> handleChannelRole(ctx.sender(), ctx.get("name"), ctx.get("target"), ChannelRole.MODERATOR)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("demote")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .required("target", StringParser.stringParser(), channelMemberSuggestions())
-                .handler(ctx -> handleChannelRole(ctx.sender(), ctx.get("name"), ctx.get("target"), ChannelRole.MEMBER)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("transfer")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .required("target", StringParser.stringParser(), channelMemberSuggestions())
-                .handler(ctx -> handleChannelTransfer(ctx.sender(), ctx.get("name"), ctx.get("target"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("info")
-                .required("name", StringParser.stringParser(), joinedChannelSuggestions())
-                .handler(ctx -> handleChannelInfo(ctx.sender(), ctx.get("name"))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("password")
-                .required("name", StringParser.stringParser(), moderatedChannelSuggestions())
-                .optional("password", StringParser.stringParser())
-                .handler(ctx -> handleChannelPassword(ctx.sender(), ctx.get("name"), ctx.getOrDefault("password", null))));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("list")
-                .handler(ctx -> handleChannelList(ctx.sender())));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("chat")
-                .required("name", StringParser.stringParser(), joinedChannelSuggestions())
-                .optional("message", StringParser.greedyStringParser())
-                .handler(ctx -> handleChannelChat(ctx.sender(), ctx.get("name"), ctx.getOrDefault("message", null))));
+                .optional("action", StringParser.stringParser(), actionSuggestions(CHANNEL_ACTIONS))
+                .optional("arg1", StringParser.stringParser(), channelArg1Suggestions())
+                .optional("rest", StringParser.greedyStringParser(), channelArg2Suggestions())
+                .handler(ctx -> dispatchChannel(
+                        ctx.sender(),
+                        ctx.getOrDefault("action", "list"),
+                        ctx.getOrDefault("arg1", null),
+                        ctx.getOrDefault("rest", null)
+                )));
 
         String ccRoot = chatAliases.getFirst();
         String[] ccExtra = chatAliases.subList(1, chatAliases.size()).toArray(String[]::new);
@@ -501,33 +196,302 @@ public final class SocialCommands {
         registeredRoots.add(root);
 
         register(registry, m -> base(m, root, extra, perm)
-                .literal("reload")
-                .handler(ctx -> {
-                    FPlayer actor = ctx.sender();
-                    core.platform().scheduler().runAsync(() -> {
-                        reloadAction.run();
-                        sender.sendSystem(actor, SocialLocalization::reloaded,
-                                Map.of("storage", core.storage().type().name()));
-                    });
-                }));
+                .optional("action", StringParser.stringParser(), actionSuggestions(ADMIN_ACTIONS))
+                .handler(ctx -> dispatchAdmin(ctx.sender(), ctx.getOrDefault("action", "status"))));
+    }
 
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("status")
-                .handler(ctx -> {
-                    FPlayer actor = ctx.sender();
-                    core.platform().scheduler().runAsync(() -> {
-                        boolean dbOk = core.storage().testConnection();
-                        boolean proxyActive = proxyRegistry != null && proxyRegistry.hasEnabledProxy();
-                        sender.sendSystem(actor, SocialLocalization::statusFormat, Map.of(
-                                "version", BuildVersion.VERSION,
-                                "storage", core.storage().type().name(),
-                                "db_ok", dbOk ? "OK" : "ERROR",
-                                "proxy", proxyActive ? "ENABLED" : "LOCAL",
-                                "parties", String.valueOf(core.parties().allParties().size()),
-                                "channels", String.valueOf(core.channels().getAllChannels().size())
-                        ));
-                    });
-                }));
+    // --- Dynamic Context-Aware Suggestion Providers ---
+
+    private SuggestionProvider<FPlayer> actionSuggestions(List<String> actions) {
+        return SuggestionProvider.blockingStrings((ctx, input) -> {
+            String prefix = prefixOf(input.lastRemainingToken());
+            return actions.stream().filter(a -> matches(a, prefix)).toList();
+        });
+    }
+
+    private SuggestionProvider<FPlayer> friendArg1Suggestions() {
+        return SuggestionProvider.blockingStrings((ctx, input) -> {
+            FPlayer actor = ctx.sender();
+            if (actor.isConsole()) return List.of();
+            String action = lower(ctx.getOrDefault("action", ""));
+            String prefix = prefixOf(input.lastRemainingToken());
+            return switch (action) {
+                case "add" -> listOnlinePlayers(actor, prefix);
+                case "accept", "deny" -> core.friends().getIncomingRequests(actor.uuid()).stream()
+                        .map(FriendRequest::senderName)
+                        .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
+                        .toList();
+                case "remove" -> listFriendNames(actor, prefix);
+                case "toggle" -> List.of("requests", "notify", "party").stream()
+                        .filter(o -> matches(o, prefix)).toList();
+                default -> List.of();
+            };
+        });
+    }
+
+    private SuggestionProvider<FPlayer> partyArg1Suggestions() {
+        return SuggestionProvider.blockingStrings((ctx, input) -> {
+            FPlayer actor = ctx.sender();
+            if (actor.isConsole()) return List.of();
+            String action = lower(ctx.getOrDefault("action", ""));
+            String prefix = prefixOf(input.lastRemainingToken());
+            return switch (action) {
+                case "invite" -> listOnlinePlayers(actor, prefix);
+                case "accept" -> core.parties().getInvitesFor(actor.uuid()).stream()
+                        .map(PartyInvite::inviterName)
+                        .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
+                        .toList();
+                case "join" -> listOpenPartyLeaders(actor, prefix);
+                case "kick", "promote", "demote", "transfer" -> listPartyMembers(actor, prefix);
+                default -> List.of();
+            };
+        });
+    }
+
+    private SuggestionProvider<FPlayer> channelArg1Suggestions() {
+        return SuggestionProvider.blockingStrings((ctx, input) -> {
+            FPlayer actor = ctx.sender();
+            if (actor.isConsole()) return List.of();
+            String action = lower(ctx.getOrDefault("action", ""));
+            String prefix = prefixOf(input.lastRemainingToken());
+            return switch (action) {
+                case "join" -> listJoinableChannels(actor, prefix);
+                case "leave", "chat", "info" -> core.channels().getChannelsOf(actor.uuid()).stream()
+                        .map(CustomChannel::name).filter(n -> matches(n, prefix)).toList();
+                case "delete", "invite", "kick", "mute", "promote", "demote", "transfer", "visibility", "password" ->
+                        listModeratedChannels(actor, prefix);
+                default -> List.of();
+            };
+        });
+    }
+
+    private SuggestionProvider<FPlayer> channelArg2Suggestions() {
+        return SuggestionProvider.blockingStrings((ctx, input) -> {
+            FPlayer actor = ctx.sender();
+            if (actor.isConsole()) return List.of();
+            String action = lower(ctx.getOrDefault("action", ""));
+            String channelName = ctx.getOrDefault("arg1", null);
+            String prefix = prefixOf(input.lastRemainingToken());
+            return switch (action) {
+                case "invite" -> listOnlinePlayers(actor, prefix);
+                case "kick", "mute", "promote", "demote", "transfer" -> {
+                    if (channelName == null || channelName.isBlank()) yield List.of();
+                    yield core.channels().getChannel(channelName)
+                            .map(ch -> ch.members().values().stream()
+                                    .filter(m -> !m.uuid().equals(actor.uuid()))
+                                    .map(ChannelMember::name)
+                                    .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
+                                    .toList())
+                            .orElse(List.of());
+                }
+                default -> List.of();
+            };
+        });
+    }
+
+    private List<String> listOnlinePlayers(FPlayer actor, String prefix) {
+        List<String> out = new ArrayList<>();
+        for (FPlayer fp : fPlayerService.getOnlineFPlayers()) {
+            if (fp.isUnknown() || fp.isConsole() || fp.uuid().equals(actor.uuid())) continue;
+            if (!canSee(actor, fp)) continue;
+            String name = fp.name();
+            if (name != null && matches(name, prefix)) out.add(name);
+        }
+        return out;
+    }
+
+    private List<String> listFriendNames(FPlayer actor, String prefix) {
+        List<String> out = new ArrayList<>();
+        for (UUID friendId : core.friends().getFriendUuids(actor.uuid())) {
+            FPlayer fp = fPlayerService.getFPlayer(friendId);
+            String name = (!fp.isUnknown() && fp.name() != null) ? fp.name() : core.friends().resolveName(friendId);
+            if (matches(name, prefix)) out.add(name);
+        }
+        return out;
+    }
+
+    private List<String> listOpenPartyLeaders(FPlayer actor, String prefix) {
+        List<String> out = new ArrayList<>();
+        for (Party party : core.parties().getOpenParties()) {
+            if (party.isMember(actor.uuid())) continue;
+            String leaderName = party.leader().map(PartyMember::name).orElse(null);
+            if (leaderName != null && !leaderName.isBlank() && matches(leaderName, prefix)) {
+                out.add(leaderName);
+            }
+        }
+        return out;
+    }
+
+    private List<String> listPartyMembers(FPlayer actor, String prefix) {
+        return core.parties().getPartyOf(actor.uuid())
+                .map(party -> party.memberList().stream()
+                        .filter(m -> !m.uuid().equals(actor.uuid()))
+                        .map(PartyMember::name)
+                        .filter(name -> name != null && !name.isBlank() && matches(name, prefix))
+                        .toList())
+                .orElse(List.of());
+    }
+
+    private List<String> listJoinableChannels(FPlayer actor, String prefix) {
+        Set<String> names = new LinkedHashSet<>();
+        for (CustomChannel ch : core.channels().getPublicChannels()) {
+            if (!ch.isMember(actor.uuid()) && matches(ch.name(), prefix)) {
+                names.add(ch.name());
+            }
+        }
+        for (ChannelInvite inv : core.channels().getInvitesFor(actor.uuid())) {
+            if (matches(inv.channelName(), prefix)) {
+                names.add(inv.channelName());
+            }
+        }
+        return List.copyOf(names);
+    }
+
+    private List<String> listModeratedChannels(FPlayer actor, String prefix) {
+        boolean isAdmin = permissionChecker.check(actor, permissionConfig.get().safeAdmin());
+        Collection<CustomChannel> source = isAdmin
+                ? core.channels().getAllChannels()
+                : core.channels().getModeratedChannelsOf(actor.uuid());
+        return source.stream()
+                .map(CustomChannel::name)
+                .filter(name -> matches(name, prefix))
+                .toList();
+    }
+
+    // --- Subcommand Dispatchers ---
+
+    private void dispatchFriend(FPlayer actor, String rawAction, String arg1, String rest) {
+        switch (lower(rawAction)) {
+            case "add" -> {
+                if (arg1 != null) handleFriendAdd(actor, arg1);
+            }
+            case "accept" -> {
+                if (arg1 != null) handleFriendAccept(actor, arg1);
+            }
+            case "deny" -> {
+                if (arg1 != null) handleFriendDeny(actor, arg1);
+            }
+            case "remove" -> {
+                if (arg1 != null) handleFriendRemove(actor, arg1);
+            }
+            case "requests" -> handleFriendRequests(actor);
+            case "toggle" -> handleFriendToggle(actor, arg1 != null ? arg1 : "requests");
+            case "chat" -> handleFriendChat(actor, joinArgs(arg1, rest));
+            default -> handleFriendList(actor);
+        }
+    }
+
+    private void dispatchParty(FPlayer actor, String rawAction, String arg1, String rest) {
+        switch (lower(rawAction)) {
+            case "create" -> handlePartyCreate(actor, joinArgs(arg1, rest));
+            case "invite" -> {
+                if (arg1 != null) handlePartyInvite(actor, arg1);
+            }
+            case "accept" -> handlePartyAccept(actor, arg1);
+            case "open" -> handlePartyOpen(actor);
+            case "join" -> {
+                if (arg1 != null) handlePartyJoin(actor, arg1);
+            }
+            case "leave" -> handlePartyLeave(actor);
+            case "kick" -> {
+                if (arg1 != null) handlePartyKick(actor, arg1);
+            }
+            case "promote" -> {
+                if (arg1 != null) handlePartyRole(actor, arg1, PartyRole.MODERATOR);
+            }
+            case "demote" -> {
+                if (arg1 != null) handlePartyRole(actor, arg1, PartyRole.MEMBER);
+            }
+            case "transfer" -> {
+                if (arg1 != null) handlePartyTransfer(actor, arg1);
+            }
+            case "disband" -> handlePartyDisband(actor);
+            case "chat" -> handlePartyChat(actor, joinArgs(arg1, rest));
+            default -> handlePartyList(actor);
+        }
+    }
+
+    private void dispatchChannel(FPlayer actor, String rawAction, String arg1, String rest) {
+        switch (lower(rawAction)) {
+            case "create" -> {
+                if (!permissionChecker.check(actor, permissionConfig.get().safeChannelCreate())) {
+                    sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                    return;
+                }
+                if (arg1 == null) return;
+                String[] extra = splitTwo(rest);
+                handleChannelCreate(actor, arg1, extra[0], extra[1]);
+            }
+            case "join" -> {
+                if (arg1 != null) handleChannelJoin(actor, arg1, firstToken(rest));
+            }
+            case "leave" -> {
+                if (arg1 != null) handleChannelLeave(actor, arg1);
+            }
+            case "delete" -> {
+                if (arg1 != null) handleChannelDelete(actor, arg1);
+            }
+            case "invite" -> {
+                String target = firstToken(rest);
+                if (arg1 != null && target != null) handleChannelInvite(actor, arg1, target);
+            }
+            case "kick" -> {
+                String target = firstToken(rest);
+                if (arg1 != null && target != null) handleChannelKick(actor, arg1, target);
+            }
+            case "mute" -> {
+                String target = firstToken(rest);
+                if (arg1 != null && target != null) handleChannelMute(actor, arg1, target);
+            }
+            case "promote" -> {
+                String target = firstToken(rest);
+                if (arg1 != null && target != null) handleChannelRole(actor, arg1, target, ChannelRole.MODERATOR);
+            }
+            case "demote" -> {
+                String target = firstToken(rest);
+                if (arg1 != null && target != null) handleChannelRole(actor, arg1, target, ChannelRole.MEMBER);
+            }
+            case "transfer" -> {
+                String target = firstToken(rest);
+                if (arg1 != null && target != null) handleChannelTransfer(actor, arg1, target);
+            }
+            case "visibility" -> {
+                if (arg1 != null) handleChannelVisibility(actor, arg1);
+            }
+            case "password" -> {
+                if (arg1 != null) handleChannelPassword(actor, arg1, firstToken(rest));
+            }
+            case "info" -> {
+                if (arg1 != null) handleChannelInfo(actor, arg1);
+            }
+            case "chat" -> {
+                if (arg1 != null) handleChannelChat(actor, arg1, rest);
+            }
+            default -> handleChannelList(actor);
+        }
+    }
+
+    private void dispatchAdmin(FPlayer actor, String rawAction) {
+        if ("reload".equalsIgnoreCase(rawAction)) {
+            core.platform().scheduler().runAsync(() -> {
+                reloadAction.run();
+                sender.sendSystem(actor, SocialLocalization::reloaded,
+                        Map.of("storage", core.storage().type().name()));
+            });
+            return;
+        }
+        core.platform().scheduler().runAsync(() -> {
+            boolean dbOk = core.storage().testConnection();
+            boolean proxyActive = proxyRegistry != null && proxyRegistry.hasEnabledProxy();
+            sender.sendSystem(actor, SocialLocalization::statusFormat, Map.of(
+                    "version", BuildVersion.VERSION,
+                    "storage", core.storage().type().name(),
+                    "db_ok", dbOk ? "OK" : "ERROR",
+                    "proxy", proxyActive ? "ENABLED" : "LOCAL",
+                    "parties", String.valueOf(core.parties().allParties().size()),
+                    "channels", String.valueOf(core.channels().getAllChannels().size())
+            ));
+        });
     }
 
     // --- Friend handlers ---
@@ -1300,6 +1264,37 @@ public final class SocialCommands {
         FPlayer fp = fPlayerService.getFPlayer(name);
         if (fp != null && !fp.isUnknown()) return Optional.of(fp.uuid());
         return core.friends().resolveUuidByName(name);
+    }
+
+    private static String prefixOf(String token) {
+        return token == null ? "" : token.toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean matches(String candidate, String lowerPrefix) {
+        return lowerPrefix.isEmpty() || candidate.toLowerCase(Locale.ROOT).startsWith(lowerPrefix);
+    }
+
+    private static String lower(String s) {
+        return s == null ? "" : s.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String joinArgs(String arg1, String rest) {
+        if (arg1 == null || arg1.isBlank()) return rest;
+        if (rest == null || rest.isBlank()) return arg1;
+        return arg1 + " " + rest;
+    }
+
+    private static String firstToken(String rest) {
+        if (rest == null || rest.isBlank()) return null;
+        String trimmed = rest.trim();
+        int idx = trimmed.indexOf(' ');
+        return idx < 0 ? trimmed : trimmed.substring(0, idx);
+    }
+
+    private static String[] splitTwo(String rest) {
+        if (rest == null || rest.isBlank()) return new String[]{null, null};
+        String[] parts = rest.trim().split("\\s+", 2);
+        return new String[]{parts[0], parts.length > 1 ? parts[1] : null};
     }
 
     private static void register(CommandRegistry registry,

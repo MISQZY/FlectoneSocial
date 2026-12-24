@@ -87,6 +87,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     private PulseMessageSender messageSender;
     private SocialCore core;
     private SocialChatDispatcher chatDispatcher;
+    private PulseSocialListener socialListener;
     private SocialCommands commands;
     private Path resolvedDataDir;
 
@@ -217,8 +218,10 @@ public final class FlectoneSocialAddon implements AddonInitializer {
 
         ListenerRegistry listeners = flectonePulse.get(ListenerRegistry.class);
         listeners.register(proxyMessenger);
-        listeners.register(new PulseSocialListener(
-                core, chatDispatcher, fPlayerService, pulseSocialService, flectonePulse.get(MessagePipeline.class)));
+        if (socialListener != null) socialListener.deactivate();
+        socialListener = new PulseSocialListener(
+                core, chatDispatcher, fPlayerService, pulseSocialService, flectonePulse.get(MessagePipeline.class));
+        listeners.register(socialListener);
 
         commands = new SocialCommands(
                 core, messageSender, chatDispatcher, fPlayerService, pulseSocialService, proxyRegistry,
@@ -243,6 +246,10 @@ public final class FlectoneSocialAddon implements AddonInitializer {
 
     @Override
     public void onDisable() {
+        if (socialListener != null) {
+            socialListener.deactivate();
+            socialListener = null;
+        }
         // Note: onDisable() is called both during /flectonepulse reload AND on server shutdown.
         // Keeping SocialCore alive across reloads avoids tearing down the HikariCP pool unnecessarily;
         // full shutdown occurs via shutdownFully() or when FlectonePulse is shutting down.
@@ -252,6 +259,10 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     }
 
     public void shutdownFully() {
+        if (socialListener != null) {
+            socialListener.deactivate();
+            socialListener = null;
+        }
         if (core != null) {
             core.shutdown();
             core = null;
