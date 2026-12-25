@@ -27,7 +27,9 @@ public record SocialAddonConfig(
         @JsonPropertyDescription("Party system limits and auto-disband timers")
         Parties parties,
         @JsonPropertyDescription("Player-created custom channels limits")
-        Channels channels
+        Channels channels,
+        @JsonPropertyDescription("Optional Simple Voice Chat integration for parties and custom channels")
+        Voice voice
 ) {
 
     public record Moderation(
@@ -106,6 +108,26 @@ public record SocialAddonConfig(
         }
     }
 
+    public record Voice(
+            @JsonPropertyDescription("Enable Simple Voice Chat integration when the voicechat plugin is installed")
+            boolean enable,
+            @JsonPropertyDescription("Automatically connect players to their party voice group on create/join/server-switch")
+            boolean autoJoinParty,
+            @JsonPropertyDescription("Simple Voice Chat group type for parties and channels: OPEN, NORMAL, or ISOLATED")
+            String groupType,
+            @JsonPropertyDescription("Hide managed party/channel voice groups from the public Simple Voice Chat group list")
+            boolean hiddenGroups
+    ) {
+        public String safeGroupType() {
+            if (groupType == null || groupType.isBlank()) return "OPEN";
+            String upper = groupType.trim().toUpperCase(java.util.Locale.ROOT);
+            return switch (upper) {
+                case "OPEN", "NORMAL", "ISOLATED" -> upper;
+                default -> "OPEN";
+            };
+        }
+    }
+
     public Limits safeLimits() {
         return limits != null ? limits : new Limits(null, null, null);
     }
@@ -120,6 +142,10 @@ public record SocialAddonConfig(
 
     public Channels safeChannels() {
         return channels != null ? channels : new Channels(true, 3, 50, 20, 8, 60L);
+    }
+
+    public Voice safeVoice() {
+        return voice != null ? voice : new Voice(true, false, "OPEN", true);
     }
 
     public SocialFeatureConfig toFeatureConfig(String partyTrigger, String friendTrigger, String channelTrigger) {

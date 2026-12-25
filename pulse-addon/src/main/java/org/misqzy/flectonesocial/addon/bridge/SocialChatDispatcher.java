@@ -40,6 +40,7 @@ public final class SocialChatDispatcher {
     private volatile SpyModule spyModule;
     private volatile PlatformPlayerAdapter platformPlayerAdapter;
     private volatile SocialEventListener eventListener = SocialEventListener.NOOP;
+    private volatile VoiceBridge voiceBridge = VoiceBridge.NOOP;
 
     public SocialChatDispatcher(SocialCore core, PulseMessageSender sender) {
         this.core = core;
@@ -92,6 +93,14 @@ public final class SocialChatDispatcher {
 
     public void setEventListener(SocialEventListener listener) {
         this.eventListener = listener == null ? SocialEventListener.NOOP : listener;
+    }
+
+    public VoiceBridge voiceBridge() {
+        return voiceBridge;
+    }
+
+    public void setVoiceBridge(VoiceBridge bridge) {
+        this.voiceBridge = bridge == null ? VoiceBridge.NOOP : bridge;
     }
 
     public boolean sendPartyChat(FPlayer author, String message) {
@@ -249,12 +258,19 @@ public final class SocialChatDispatcher {
             deliverPartyNoticeLocal(m.recipients(), m.kind(), m.subject());
             if (m.kind() == SyncMessage.PartyNoticeKind.KICKED
                     || m.kind() == SyncMessage.PartyNoticeKind.DISBANDED) {
-                clearStalePartyChatAsync();
+                clearStalePartyChatAsync(m.partyId());
             }
-        } else if (message instanceof SyncMessage.PartyUpdated || message instanceof SyncMessage.PartyDisbanded) {
-            clearStalePartyChatAsync();
+        } else if (message instanceof SyncMessage.PartyUpdated m) {
+            voiceBridge.onPartyRenamed(m.party());
+            clearStalePartyChatAsync(m.party().id());
+        } else if (message instanceof SyncMessage.PartyDisbanded m) {
+            voiceBridge.onPartyDisbanded(m.partyId());
+            clearStalePartyChatAsync(m.partyId());
         } else if (message instanceof SyncMessage.ChannelInvalidated m) {
+            voiceBridge.onChannelInvalidated(m.normalizedChannelName(), m.deleted());
             clearStaleChannelChatAsync(m.normalizedChannelName(), m.deleted());
+        } else if (message instanceof SyncMessage.ChannelRenamed m) {
+            core.channels().getChannel(m.newName()).ifPresent(voiceBridge::onChannelRenamed);
         } else if (message instanceof SyncMessage.ChannelInviteSent m) {
             FPlayer target = players.getFPlayer(m.targetUuid());
             if (isLocalPlayer(target)) {
@@ -394,7 +410,7 @@ public final class SocialChatDispatcher {
         }
     }
 
-    private void clearStalePartyChatAsync() {
+    private void clearStalePartyChatAsync(UUID affectedPartyId) {
         FPlayerService players = this.fPlayerService;
         if (players == null) return;
         core.platform().scheduler().runAsync(() -> {
@@ -403,6 +419,9 @@ public final class SocialChatDispatcher {
                 if (local == null || local.isUnknown() || local.isConsole()) continue;
                 if (core.parties().getPartyOf(local.uuid()).isPresent()) continue;
 
+                if (affectedPartyId != null) {
+                    voiceBridge.onPartyMemberLeft(local.uuid(), affectedPartyId);
+                }
                 if (pulseSocial != null
                         && PulseChatRegistrar.CHAT_PARTY.equalsIgnoreCase(pulseSocial.getSetting(local, SettingText.CHAT_NAME))) {
                     pulseSocial.saveSetting(local, SettingText.CHAT_NAME, null);

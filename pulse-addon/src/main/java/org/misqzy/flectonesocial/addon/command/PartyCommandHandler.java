@@ -74,7 +74,8 @@ final class PartyCommandHandler {
             case "disband" -> handleDisband(actor);
             case "list" -> handleList(actor, root, SocialCommandSupport.parsePageOrInvalid(arg1));
             case "chat" -> handleChat(actor, SocialCommandSupport.joinArgs(arg1, rest));
-            default -> support.sendUsage(actor, root, root + " <create|rename|invite|accept|open|join|leave|kick|promote|demote|transfer|disband|list|chat>");
+            case "voice" -> handleVoice(actor);
+            default -> support.sendUsage(actor, root, root + " <create|rename|invite|accept|open|join|leave|kick|promote|demote|transfer|disband|list|chat|voice>");
         }
     }
 
@@ -84,7 +85,10 @@ final class PartyCommandHandler {
             String resolvedName = (name == null || name.isBlank()) ? support.defaultPartyName(actor) : name;
             var res = support.core.parties().createParty(actor.uuid(), actor.name(), resolvedName);
             switch (res.status()) {
-                case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.party().created(), Map.of("party", res.party().name()));
+                case SUCCESS -> {
+                    support.sender.sendSystem(actor, loc -> loc.party().created(), Map.of("party", res.party().name()));
+                    support.voiceBridge().onPartyJoined(actor.uuid(), res.party());
+                }
                 case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
                 case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
                 default -> {}
@@ -97,7 +101,10 @@ final class PartyCommandHandler {
         support.runAsync(() -> {
             var res = support.core.parties().renameParty(actor.uuid(), newName);
             switch (res.status()) {
-                case SUCCESS -> support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.RENAMED, res.party().name());
+                case SUCCESS -> {
+                    support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.RENAMED, res.party().name());
+                    support.voiceBridge().onPartyRenamed(res.party());
+                }
                 case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
                 case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
                 case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
@@ -139,7 +146,10 @@ final class PartyCommandHandler {
             UUID inviterUuid = inviterName == null ? null : support.resolveUuid(inviterName).orElse(null);
             var res = support.core.parties().acceptInvite(actor.uuid(), actor.name(), inviterUuid);
             switch (res.status()) {
-                case SUCCESS -> support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.JOINED, actor.name());
+                case SUCCESS -> {
+                    support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.JOINED, actor.name());
+                    support.voiceBridge().onPartyJoined(actor.uuid(), res.party());
+                }
                 case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
                 case PARTY_FULL -> support.sender.sendSystem(actor, loc -> loc.party().partyFull(), Map.of());
                 case INVITE_NOT_FOUND, PARTY_NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.party().inviteNotFound(), Map.of());
@@ -179,7 +189,10 @@ final class PartyCommandHandler {
             }
             var res = support.core.parties().joinOpenParty(actor.uuid(), actor.name(), leaderUuid);
             switch (res.status()) {
-                case SUCCESS -> support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.JOINED, actor.name());
+                case SUCCESS -> {
+                    support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.JOINED, actor.name());
+                    support.voiceBridge().onPartyJoined(actor.uuid(), res.party());
+                }
                 case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
                 case PARTY_NOT_OPEN -> support.sender.sendSystem(actor, loc -> loc.party().notOpen(), Map.of());
                 case PARTY_FULL -> support.sender.sendSystem(actor, loc -> loc.party().partyFull(), Map.of());
@@ -204,6 +217,7 @@ final class PartyCommandHandler {
             support.clearPulseChatIf(actor, PulseChatRegistrar.CHAT_PARTY);
             support.sender.sendSystem(actor, loc -> loc.party().left(), Map.of("player", actor.name()));
             if (res.party() != null && res.party().size() > 0 && !res.party().isMember(actor.uuid())) {
+                support.voiceBridge().onPartyMemberLeft(actor.uuid(), res.party().id());
                 support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.LEFT, actor.name());
                 if (wasLeader) {
                     String newLeaderName = res.party().leader()
@@ -211,6 +225,8 @@ final class PartyCommandHandler {
                             .orElseGet(() -> support.core.friends().resolveName(res.party().leaderUuid()));
                     support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.LEADER_TRANSFERRED, newLeaderName);
                 }
+            } else if (res.party() != null) {
+                support.voiceBridge().onPartyDisbanded(res.party().id());
             }
         });
     }
@@ -231,6 +247,7 @@ final class PartyCommandHandler {
                     if (!kicked.isUnknown()) {
                         support.clearPulseChatIf(kicked, PulseChatRegistrar.CHAT_PARTY);
                     }
+                    support.voiceBridge().onPartyMemberLeft(targetUuid, res.party().id());
                     support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.KICKED, resolvedName, targetUuid);
                 }
                 case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
@@ -295,6 +312,7 @@ final class PartyCommandHandler {
                     FPlayer fp = support.fPlayerService.getFPlayer(member.uuid());
                     if (!fp.isUnknown()) support.clearPulseChatIf(fp, PulseChatRegistrar.CHAT_PARTY);
                 }
+                support.voiceBridge().onPartyDisbanded(res.party().id());
                 support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.DISBANDED, "");
             } else if (res.status() == PartyService.Status.NOT_IN_PARTY) {
                 support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
@@ -382,5 +400,27 @@ final class PartyCommandHandler {
             return;
         }
         support.chatDispatcher.sendPartyChat(actor, message);
+    }
+
+    private void handleVoice(FPlayer actor) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            if (!support.core.featureConfig().partiesEnabled()) {
+                support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                return;
+            }
+            Optional<Party> partyOpt = support.core.parties().getPartyOf(actor.uuid());
+            if (partyOpt.isEmpty()) {
+                support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+                return;
+            }
+            Party party = partyOpt.get();
+            switch (support.voiceBridge().togglePartyVoice(actor.uuid(), party)) {
+                case CONNECTED -> support.sender.sendSystem(actor, loc -> loc.party().voiceJoined(), Map.of("party", party.name()));
+                case DISCONNECTED -> support.sender.sendSystem(actor, loc -> loc.party().voiceLeft(), Map.of("party", party.name()));
+                case PLAYER_NOT_CONNECTED -> support.sender.sendSystem(actor, SocialLocalization::voiceNotConnected, Map.of());
+                case UNAVAILABLE -> support.sender.sendSystem(actor, SocialLocalization::voiceUnavailable, Map.of());
+            }
+        });
     }
 }

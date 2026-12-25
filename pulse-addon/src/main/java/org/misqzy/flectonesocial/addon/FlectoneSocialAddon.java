@@ -44,6 +44,7 @@ import org.misqzy.flectonesocial.addon.bridge.PulsePlatform;
 import org.misqzy.flectonesocial.addon.bridge.PulseProxyMessenger;
 import org.misqzy.flectonesocial.addon.bridge.PulseScheduler;
 import org.misqzy.flectonesocial.addon.bridge.SocialChatDispatcher;
+import org.misqzy.flectonesocial.addon.bridge.VoiceBridge;
 import org.misqzy.flectonesocial.addon.command.SocialCommands;
 import org.misqzy.flectonesocial.addon.config.SocialAddonConfig;
 import org.misqzy.flectonesocial.addon.config.SocialCommandConfig;
@@ -89,6 +90,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     private volatile Logger activeLogger;
     private volatile SocialEventListener eventListener;
     private volatile LimitResolver customLimitResolver;
+    private volatile VoiceBridge voiceBridge = VoiceBridge.NOOP;
     private volatile FPlayerService activeFPlayerService;
     private volatile SocialService activePulseSocialService;
     private volatile PermissionChecker activePermissionChecker;
@@ -161,6 +163,17 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         this.eventListener = listener == null ? SocialEventListener.NOOP : listener;
         if (core != null) core.setEventListener(this.eventListener);
         if (chatDispatcher != null) chatDispatcher.setEventListener(this.eventListener);
+    }
+
+    public VoiceBridge voiceBridge() {
+        return voiceBridge;
+    }
+
+    public void setVoiceBridge(VoiceBridge bridge) {
+        this.voiceBridge = bridge == null ? VoiceBridge.NOOP : bridge;
+        if (chatDispatcher != null) {
+            chatDispatcher.setVoiceBridge(this.voiceBridge);
+        }
     }
 
     @Override
@@ -277,10 +290,13 @@ public final class FlectoneSocialAddon implements AddonInitializer {
 
             chatDispatcher = new SocialChatDispatcher(core, messageSender);
             chatDispatcher.setEventListener(eventListener);
+            chatDispatcher.setVoiceBridge(voiceBridge);
             core.setExternalSyncObserver(chatDispatcher::handleRemoteSync);
         } else {
             pulsePlatform.setOnlineCheck(onlineCheck);
             core.reload(storageConfig, featureConfig);
+            chatDispatcher.setVoiceBridge(voiceBridge);
+            voiceBridge.onConfigReloaded();
         }
 
         PlatformPlayerAdapter platformPlayerAdapter = tryGet(flectonePulse, PlatformPlayerAdapter.class);
@@ -319,6 +335,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
                     core.reload(reloadedStorage, buildFeatureConfig(fileFacade));
                     core.channels().loadAllFromStorage();
                     core.parties().loadAllFromStorage();
+                    voiceBridge.onConfigReloaded();
                     for (FPlayer online : fPlayerService.getPlatformFPlayers()) {
                         if (!online.isUnknown() && !online.isConsole()) {
                             core.friends().loadPlayer(online.uuid(), online.name());

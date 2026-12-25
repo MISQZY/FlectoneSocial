@@ -108,8 +108,12 @@ final class ChannelCommandHandler {
                 if (arg1 == null) support.sendUsage(actor, root + " chat", root + " chat <channel> [message]");
                 else handleChat(actor, arg1, SocialCommandSupport.joinArgs(arg2, rest));
             }
+            case "voice" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " voice", root + " voice <channel>");
+                else handleVoice(actor, arg1);
+            }
             case "list" -> handleList(actor, root, SocialCommandSupport.parsePageOrInvalid(arg1));
-            default -> support.sendUsage(actor, root, root + " <create|rename|join|leave|delete|invite|kick|mute|promote|demote|transfer|visibility|password|info|list|chat>");
+            default -> support.sendUsage(actor, root, root + " <create|rename|join|leave|delete|invite|kick|mute|promote|demote|transfer|visibility|password|info|list|chat|voice>");
         }
     }
 
@@ -144,12 +148,15 @@ final class ChannelCommandHandler {
             var res = support.core.channels().renameChannel(actor.uuid(), oldName, newName, newTag);
             int maxLen = Math.min(Math.max(2, support.core.featureConfig().maxChannelNameLength()), ChannelService.MAX_SQL_NAME_LENGTH);
             switch (res.status()) {
-                case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.channel().renamed(),
-                        Map.of(
-                                "old_channel", previousDisplay,
-                                "channel", res.channel().name(),
-                                "tag", res.channel().tag()
-                        ));
+                case SUCCESS -> {
+                    support.voiceBridge().onChannelRenamed(res.channel());
+                    support.sender.sendSystem(actor, loc -> loc.channel().renamed(),
+                            Map.of(
+                                    "old_channel", previousDisplay,
+                                    "channel", res.channel().name(),
+                                    "tag", res.channel().tag()
+                            ));
+                }
                 case NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", oldName));
                 case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
                 case INVALID_NAME -> support.sender.sendSystem(actor, loc -> loc.channel().invalidName(),
@@ -191,6 +198,7 @@ final class ChannelCommandHandler {
             switch (res.status()) {
                 case SUCCESS -> {
                     support.clearChannelChatForMember(actor.uuid(), res.channel().name());
+                    support.voiceBridge().onChannelMemberRemoved(actor.uuid(), res.channel().id());
                     support.sender.sendSystem(actor, loc -> loc.channel().left(), Map.of("channel", res.channel().name()));
                 }
                 case NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", name));
@@ -213,6 +221,7 @@ final class ChannelCommandHandler {
                     for (UUID memberUuid : res.channel().members().keySet()) {
                         support.clearChannelChatForMember(memberUuid, deletedName);
                     }
+                    support.voiceBridge().onChannelDeleted(res.channel().id());
                     support.sender.sendSystem(actor, loc -> loc.channel().deleted(), Map.of("channel", deletedName));
                 }
                 case NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", name));
@@ -265,6 +274,7 @@ final class ChannelCommandHandler {
                 case SUCCESS -> {
                     String resolvedName = support.core.friends().resolveName(targetUuid);
                     support.clearChannelChatForMember(targetUuid, res.channel().name());
+                    support.voiceBridge().onChannelMemberRemoved(targetUuid, res.channel().id());
                     support.sender.sendSystem(actor, loc -> loc.channel().kicked(),
                             Map.of("target", resolvedName, "channel", res.channel().name()));
                     FPlayer kicked = support.fPlayerService.getFPlayer(targetUuid);
@@ -295,6 +305,9 @@ final class ChannelCommandHandler {
             switch (res.status()) {
                 case SUCCESS -> {
                     String resolvedName = support.core.friends().resolveName(targetUuid);
+                    if (res.targetMuted()) {
+                        support.voiceBridge().onChannelMemberRemoved(targetUuid, res.channel().id());
+                    }
                     Function<SocialLocalization, String> msg = res.targetMuted()
                             ? loc -> loc.channel().muted()
                             : loc -> loc.channel().unmuted();
@@ -503,5 +516,36 @@ final class ChannelCommandHandler {
             return;
         }
         support.chatDispatcher.sendChannelChat(actor, channelName, message);
+    }
+
+    private void handleVoice(FPlayer actor, String channelName) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            if (!support.core.featureConfig().channelsEnabled()) {
+                support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                return;
+            }
+            Optional<CustomChannel> chOpt = support.core.channels().getChannel(channelName);
+            if (chOpt.isEmpty()) {
+                support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", channelName));
+                return;
+            }
+            CustomChannel channel = chOpt.get();
+            ChannelMember membership = channel.member(actor.uuid()).orElse(null);
+            if (membership == null) {
+                support.sender.sendSystem(actor, loc -> loc.channel().notMember(), Map.of("channel", channel.name()));
+                return;
+            }
+            if (membership.muted()) {
+                support.sender.sendSystem(actor, loc -> loc.channel().youAreMuted(), Map.of("channel", channel.name()));
+                return;
+            }
+            switch (support.voiceBridge().toggleChannelVoice(actor.uuid(), channel)) {
+                case CONNECTED -> support.sender.sendSystem(actor, loc -> loc.channel().voiceJoined(), Map.of("channel", channel.name()));
+                case DISCONNECTED -> support.sender.sendSystem(actor, loc -> loc.channel().voiceLeft(), Map.of("channel", channel.name()));
+                case PLAYER_NOT_CONNECTED -> support.sender.sendSystem(actor, SocialLocalization::voiceNotConnected, Map.of());
+                case UNAVAILABLE -> support.sender.sendSystem(actor, SocialLocalization::voiceUnavailable, Map.of());
+            }
+        });
     }
 }

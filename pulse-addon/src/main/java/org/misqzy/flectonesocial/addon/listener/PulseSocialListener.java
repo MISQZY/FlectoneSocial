@@ -107,6 +107,8 @@ public final class PulseSocialListener implements PulseListener {
         core.platform().scheduler().runAsync(() -> {
             core.friends().loadPlayer(player.uuid(), player.name());
             core.parties().syncPlayerPartyFromStorage(player.uuid());
+            core.parties().getPartyOf(player.uuid())
+                    .ifPresent(party -> chatDispatcher.voiceBridge().onPartyJoined(player.uuid(), party));
             if (firstLocalPlayer) {
                 core.channels().loadAllFromStorage();
             }

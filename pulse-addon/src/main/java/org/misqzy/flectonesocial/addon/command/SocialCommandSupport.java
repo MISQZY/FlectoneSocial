@@ -13,6 +13,7 @@ import net.flectone.pulse.service.SocialService;
 import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
 import org.misqzy.flectonesocial.addon.bridge.PulseMessageSender;
 import org.misqzy.flectonesocial.addon.bridge.SocialChatDispatcher;
+import org.misqzy.flectonesocial.addon.bridge.VoiceBridge;
 import org.misqzy.flectonesocial.addon.config.SocialAddonConfig;
 import org.misqzy.flectonesocial.addon.config.SocialCommandConfig;
 import org.misqzy.flectonesocial.addon.config.SocialLocalization;
@@ -204,6 +205,10 @@ final class SocialCommandSupport {
 
     boolean isLocalPlayer(FPlayer fp) {
         return chatDispatcher != null ? chatDispatcher.isLocalPlayer(fp) : (fp != null && !fp.isUnknown() && fp.isOnline());
+    }
+
+    VoiceBridge voiceBridge() {
+        return chatDispatcher != null ? chatDispatcher.voiceBridge() : VoiceBridge.NOOP;
     }
 
     void notifyParty(Party party, org.misqzy.flectonesocial.common.network.SyncMessage.PartyNoticeKind kind, String subject) {

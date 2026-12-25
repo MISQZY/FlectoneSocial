@@ -72,11 +72,11 @@ public final class SocialCommands {
     );
     static final List<String> PARTY_ACTIONS = List.of(
             "create", "rename", "invite", "accept", "open", "join", "leave", "kick",
-            "promote", "demote", "transfer", "disband", "list", "chat"
+            "promote", "demote", "transfer", "disband", "list", "chat", "voice"
     );
     static final List<String> CHANNEL_ACTIONS = List.of(
             "create", "rename", "join", "leave", "delete", "invite", "kick", "mute",
-            "promote", "demote", "transfer", "visibility", "password", "info", "list", "chat"
+            "promote", "demote", "transfer", "visibility", "password", "info", "list", "chat", "voice"
     );
     static final List<String> ADMIN_ACTIONS = List.of("reload", "status");
 
@@ -307,7 +307,7 @@ public final class SocialCommands {
                 String prefix = prefixOf(remaining);
                 List<String> values = switch (action) {
                     case "join" -> listJoinableChannels(actor, prefix);
-                    case "leave", "chat" -> listJoinedChannels(actor, prefix);
+                    case "leave", "chat", "voice" -> listJoinedChannels(actor, prefix);
                     case "info" -> listInfoChannels(actor, prefix);
                     case "delete", "rename", "invite", "kick", "mute", "promote", "demote", "transfer", "visibility", "password" ->
                             listModeratedChannels(actor, prefix);

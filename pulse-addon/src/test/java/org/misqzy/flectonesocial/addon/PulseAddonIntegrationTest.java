@@ -151,7 +151,7 @@ class PulseAddonIntegrationTest {
         SocialAddonConfig cfg = new SocialAddonConfig(
                 true, true, null,
                 new SocialAddonConfig.Limits(List.of(10, 25, 50, 150), List.of(4, 8), List.of(1, 3)),
-                null, null, null);
+                null, null, null, null);
         PulseLimitResolver resolver = new PulseLimitResolver(() -> fPlayerService, () -> checker, () -> cfg);
 
         assertEquals(10, resolver.maxFriends(lowUser, 50));      // overrides default downward
@@ -390,7 +390,7 @@ class PulseAddonIntegrationTest {
         MessageDispatcher dispatcher = proxy(MessageDispatcher.class, (m, args) -> null);
         MessagePipeline pipeline = proxy(MessagePipeline.class, (m, args) -> TagResolver.empty());
 
-        AddonConfig<SocialAddonConfig> addonCfg = fakeAddonConfig(new SocialAddonConfig(true, true, null, null, null, null, null));
+        AddonConfig<SocialAddonConfig> addonCfg = fakeAddonConfig(new SocialAddonConfig(true, true, null, null, null, null, null, null));
         AddonConfig<SocialMessageConfig> msgCfg = fakeAddonConfig(new SocialMessageConfig(true, null, null, null));
         AddonConfig<SocialCommandConfig> cmdCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
         AddonConfig<SocialPermissionConfig> permCfg = fakeAddonConfig(new SocialPermissionConfig(null, null, null, null, null));
@@ -462,10 +462,30 @@ class PulseAddonIntegrationTest {
         assertTrue(partyActions.contains("create"));
         assertTrue(partyActions.contains("rename"));
         assertTrue(partyActions.contains("invite"));
+        assertTrue(partyActions.contains("voice"));
 
         List<String> channelActions = manager.suggestionFactory().suggestImmediately(alice, "channel ").list()
                 .stream().map(Suggestion::suggestion).toList();
         assertTrue(channelActions.contains("rename"));
+        assertTrue(channelActions.contains("voice"));
+
+        AtomicInteger partyVoiceToggles = new AtomicInteger();
+        AtomicInteger channelVoiceToggles = new AtomicInteger();
+        chatDispatcher.setVoiceBridge(new org.misqzy.flectonesocial.addon.bridge.VoiceBridge() {
+            @Override public boolean isAvailable() { return true; }
+            @Override public VoiceStatus togglePartyVoice(UUID playerUuid, org.misqzy.flectonesocial.common.domain.Party party) {
+                partyVoiceToggles.incrementAndGet();
+                return VoiceStatus.CONNECTED;
+            }
+            @Override public VoiceStatus toggleChannelVoice(UUID playerUuid, org.misqzy.flectonesocial.common.domain.CustomChannel channel) {
+                channelVoiceToggles.incrementAndGet();
+                return VoiceStatus.CONNECTED;
+            }
+        });
+        manager.commandExecutor().executeCommand(alice, "party voice").join();
+        manager.commandExecutor().executeCommand(alice, "channel voice Рынок").join();
+        assertEquals(1, partyVoiceToggles.get());
+        assertEquals(1, channelVoiceToggles.get());
 
         List<String> partyInviteTargets = manager.suggestionFactory().suggestImmediately(alice, "party invite ").list()
                 .stream().map(Suggestion::suggestion).toList();
@@ -656,7 +676,7 @@ class PulseAddonIntegrationTest {
         MessageDispatcher dispatcher = proxy(MessageDispatcher.class, (m, args) -> null);
         MessagePipeline pipeline = proxy(MessagePipeline.class, (m, args) -> TagResolver.empty());
 
-        AddonConfig<SocialAddonConfig> addonCfg = fakeAddonConfig(new SocialAddonConfig(true, true, null, null, null, null, null));
+        AddonConfig<SocialAddonConfig> addonCfg = fakeAddonConfig(new SocialAddonConfig(true, true, null, null, null, null, null, null));
         AddonConfig<SocialMessageConfig> msgCfg = fakeAddonConfig(new SocialMessageConfig(true, null, null, null));
         AddonConfig<SocialCommandConfig> cmdCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
         AddonConfig<SocialPermissionConfig> permCfg = fakeAddonConfig(new SocialPermissionConfig(null, null, null, null, null));

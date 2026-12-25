@@ -26,3 +26,8 @@ channels:
   max_name_length: 20
   max_tag_length: 8
   invite_expire_seconds: 60
+voice:
+  enable: true
+  auto_join_party: false
+  group_type: OPEN
+  hidden_groups: true

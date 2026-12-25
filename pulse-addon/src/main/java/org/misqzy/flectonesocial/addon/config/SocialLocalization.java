@@ -15,6 +15,8 @@ public record SocialLocalization(
         String usage,
         String nullPage,
         String statusFormat,
+        String voiceUnavailable,
+        String voiceNotConnected,
         Labels labels,
         Roles roles,
         FriendMessages friend,
@@ -116,7 +118,9 @@ public record SocialLocalization(
             String promoted,
             String demoted,
             String invalidRoleChange,
-            String renamed
+            String renamed,
+            String voiceJoined,
+            String voiceLeft
     ) {}
 
     public record ChannelMessages(
@@ -152,6 +156,8 @@ public record SocialLocalization(
             String demoted,
             String ownerTransferred,
             String infoFormat,
-            String renamed
+            String renamed,
+            String voiceJoined,
+            String voiceLeft
     ) {}
 }

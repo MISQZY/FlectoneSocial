@@ -9,6 +9,8 @@ setting_updated: "<fcolor:1>✦ Setting <fcolor:2><setting><fcolor:1>: <state>"
 usage: "<hover:show_text:\"<fcolor:2>Use<br><fcolor:1>/<syntax>\"><click:suggest_command:\"/<command> \"><fcolor:2>┌<br>│ Usage →<br>│ <fcolor:1>/<syntax><br><fcolor:2>└"
 null_page: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>This page doesn't exist"
 status_format: "<fcolor:1>★ <fcolor:2>FlectoneSocial v<version><fcolor:1> | Storage: <fcolor:2><storage><fcolor:1> (<db_ok>) | Proxy: <fcolor:2><proxy><fcolor:1> | Parties: <fcolor:2><parties><fcolor:1> | Channels: <fcolor:2><channels>"
+voice_unavailable: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Simple Voice Chat integration is not available on this server"
+voice_not_connected: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>You are not connected to Simple Voice Chat"
 
 labels:
   enabled: "<color:#98FB98>on</color>"
@@ -96,6 +98,8 @@ party:
   demoted: "<fcolor:1>✦ <fcolor:2><target><fcolor:1> demoted to party member"
   invalid_role_change: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Cannot change that player's role"
   renamed: "<fcolor:1>✦ Party renamed to <fcolor:2><party>"
+  voice_joined: "<fcolor:1>✦ Connected to voice group <fcolor:2><party>"
+  voice_left: "<fcolor:1>✦ Disconnected from party voice group"
 
 channel:
   created: "<fcolor:1>✦ Created channel <fcolor:2><channel><fcolor:1> [<tag>]"
@@ -131,3 +135,5 @@ channel:
   owner_transferred: "<fcolor:1>✦ Ownership of <fcolor:2><channel><fcolor:1> transferred to <fcolor:2><target>"
   info_format: "<fcolor:2>▋ Channel <channel> <color:#929493>[<tag>]</color><br><fcolor:1>Owner: <fcolor:2><owner><br><fcolor:1>Access: <fcolor:2><visibility><br><fcolor:1>Members (<size>): <members>"
   renamed: "<fcolor:1>✦ Channel <fcolor:2><old_channel><fcolor:1> renamed to <fcolor:2><channel><fcolor:1> [<tag>]"
+  voice_joined: "<fcolor:1>✦ Connected to voice channel <fcolor:2><channel>"
+  voice_left: "<fcolor:1>✦ Disconnected from voice channel <fcolor:2><channel>"
