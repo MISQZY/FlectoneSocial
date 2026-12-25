@@ -35,4 +35,8 @@ public interface FlectoneSocialAPI {
     ChatMode getChatMode(UUID playerUuid);
 
     Optional<String> getActiveChannelName(UUID playerUuid);
+
+    default boolean isInVoiceGroup(UUID playerUuid) {
+        return false;
+    }
 }

@@ -5,7 +5,9 @@ import de.maxhenkel.voicechat.api.ServerPlayer;
 import de.maxhenkel.voicechat.api.VoicechatConnection;
 import de.maxhenkel.voicechat.api.VoicechatServerApi;
 import de.maxhenkel.voicechat.api.events.JoinGroupEvent;
+import de.maxhenkel.voicechat.api.events.LeaveGroupEvent;
 import de.maxhenkel.voicechat.api.events.PlayerConnectedEvent;
+import de.maxhenkel.voicechat.api.events.PlayerDisconnectedEvent;
 import de.maxhenkel.voicechat.api.events.VoicechatServerStartedEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -234,6 +236,130 @@ class SimpleVoiceChatHookTest {
         assertEquals(party.id(), aliceConn.group.getId());
         assertEquals(Group.Type.ISOLATED, aliceConn.group.getType());
         assertFalse(aliceConn.group.isHidden());
+    }
+
+    @Test
+    void playerDisconnectAndLeaveGroupUntrackMembersAndRemoveEmptyGroups() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        FakeConnection aliceConn = new FakeConnection(alice);
+        FakeConnection bobConn = new FakeConnection(bob);
+        svcConnections.put(alice, aliceConn);
+        svcConnections.put(bob, bobConn);
+
+        Party party = core.parties().createParty(alice, "Alice", "Cleanup").party();
+        SimpleVoiceChatHook hook = new SimpleVoiceChatHook(() -> addon, Logger.getLogger("VoiceTest"));
+        startServer(hook);
+
+        assertEquals(VoiceBridge.VoiceStatus.CONNECTED, hook.togglePartyVoice(alice, party));
+        assertEquals(VoiceBridge.VoiceStatus.CONNECTED, hook.togglePartyVoice(bob, party));
+        assertEquals(2, hook.trackedMemberCount());
+
+        // Alice leaves the SVC group manually -> tracked count drops to 1, group stays alive for Bob
+        Group managedGroup = aliceConn.group;
+        aliceConn.group = null;
+        LeaveGroupEvent leaveEvent = proxy(LeaveGroupEvent.class, (m, args) -> switch (m.getName()) {
+            case "getGroup" -> managedGroup;
+            case "getConnection" -> aliceConn.proxy;
+            default -> null;
+        });
+        hook.onLeaveGroup(leaveEvent);
+        assertEquals(1, hook.trackedMemberCount());
+        assertNotNull(svcGroups.get(party.id()));
+
+        // Bob disconnects from SVC -> tracked count drops to 0 (no memory leak) and empty group is removed
+        bobConn.group = null;
+        bobConn.connected = false;
+        PlayerDisconnectedEvent disconnectEvent = proxy(PlayerDisconnectedEvent.class, (m, args) ->
+                "getPlayerUuid".equals(m.getName()) ? bob : null);
+        hook.onPlayerDisconnected(disconnectEvent);
+        assertEquals(0, hook.trackedMemberCount());
+        assertNull(svcGroups.get(party.id()));
+    }
+
+    @Test
+    void perPlayerVoiceToggleAndVoiceIndicatorsWork() throws Exception {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        FakeConnection aliceConn = new FakeConnection(alice);
+        FakeConnection bobConn = new FakeConnection(bob);
+        svcConnections.put(alice, aliceConn);
+        svcConnections.put(bob, bobConn);
+
+        // Server default autoJoinParty = false, Alice opts IN via /friend toggle voice
+        SocialAddonConfig cfg = new SocialAddonConfig(
+                true, true, null, null, null, null, null,
+                new SocialAddonConfig.Voice(true, false, "OPEN", true));
+        Field addonCfgField = FlectoneSocialAddon.class.getDeclaredField("addonConfig");
+        addonCfgField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        net.flectone.pulse.config.AddonConfig<SocialAddonConfig> fakeAddonCfg =
+                proxy(net.flectone.pulse.config.AddonConfig.class, (m, args) -> "get".equals(m.getName()) ? cfg : null);
+        addonCfgField.set(addon, fakeAddonCfg);
+
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+        core.friends().updateSettings(core.friends().getSettings(alice, "Alice").withAutoJoinVoice(true));
+
+        Party party = core.parties().createParty(alice, "Alice", "VoiceSquad").party();
+        core.parties().invite(alice, "Alice", bob, "Bob");
+        party = core.parties().acceptInvite(bob, "Bob", alice).party();
+
+        SimpleVoiceChatHook hook = new SimpleVoiceChatHook(() -> addon, Logger.getLogger("VoiceTest"));
+        startServer(hook);
+
+        hook.onPartyJoined(alice, party);
+        hook.onPartyJoined(bob, party);
+
+        assertTrue(hook.isPlayerInVoiceGroup(alice, party.id()));
+        assertTrue(hook.isPlayerInAnyVoiceGroup(alice));
+        assertFalse(hook.isPlayerInVoiceGroup(bob, party.id()));
+        assertFalse(hook.isPlayerInAnyVoiceGroup(bob));
+    }
+
+    @Test
+    void crossServerVoiceContinuityRestoresPartyAndChannelVoiceWhenAutoJoinDisabled() throws Exception {
+        UUID alice = UUID.randomUUID();
+        FakeConnection aliceConn = new FakeConnection(alice);
+        svcConnections.put(alice, aliceConn);
+
+        // Server has autoJoinParty = false
+        SocialAddonConfig cfg = new SocialAddonConfig(
+                true, true, null, null, null, null, null,
+                new SocialAddonConfig.Voice(true, false, "OPEN", true));
+        Field addonCfgField = FlectoneSocialAddon.class.getDeclaredField("addonConfig");
+        addonCfgField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        net.flectone.pulse.config.AddonConfig<SocialAddonConfig> fakeAddonCfg =
+                proxy(net.flectone.pulse.config.AddonConfig.class, (m, args) -> "get".equals(m.getName()) ? cfg : null);
+        addonCfgField.set(addon, fakeAddonCfg);
+
+        Party party = core.parties().createParty(alice, "Alice", "CrossServer").party();
+        SimpleVoiceChatHook hook = new SimpleVoiceChatHook(() -> addon, Logger.getLogger("VoiceTest"));
+        startServer(hook);
+
+        // Remote server reported Alice was in party voice before switching servers
+        hook.onRemoteVoiceState(alice, party.id(), true, true);
+        PlayerConnectedEvent connectedEvent = proxy(PlayerConnectedEvent.class, (m, args) ->
+                "getConnection".equals(m.getName()) ? aliceConn.proxy : null);
+        hook.onPlayerConnected(connectedEvent);
+
+        assertNotNull(aliceConn.group);
+        assertEquals(party.id(), aliceConn.group.getId());
+        assertTrue(hook.isPlayerInVoiceGroup(alice, party.id()));
+
+        // Reset connection, test channel voice continuity and explicit active=false cancellation
+        aliceConn.group = null;
+        CustomChannel ch = core.channels().createChannel(alice, "Alice", "Radio", "RAD", null, true).channel();
+        hook.onRemoteVoiceState(alice, ch.id(), false, true);
+        hook.onRemoteVoiceState(alice, ch.id(), false, false); // cancelled before switch
+        hook.onPlayerConnected(connectedEvent);
+        assertNull(aliceConn.group);
+
+        hook.onRemoteVoiceState(alice, ch.id(), false, true);
+        hook.onPlayerConnected(connectedEvent);
+        assertNotNull(aliceConn.group);
+        assertEquals(ch.id(), aliceConn.group.getId());
     }
 
     private void startServer(SimpleVoiceChatHook hook) {

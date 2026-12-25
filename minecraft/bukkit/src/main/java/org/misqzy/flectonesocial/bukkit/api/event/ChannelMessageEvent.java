@@ -1,7 +1,5 @@
 package org.misqzy.flectonesocial.bukkit.api.event;
 
-import org.bukkit.Bukkit;
-import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 
@@ -11,7 +9,7 @@ import java.util.UUID;
  * Fired when a player sends a message in a custom channel.
  * <p>May be called asynchronously on the chat thread; inspect {@link #isAsynchronous()}.</p>
  */
-public final class ChannelMessageEvent extends Event {
+public final class ChannelMessageEvent extends SocialBukkitEvent {
 
     private static final HandlerList HANDLERS = new HandlerList();
 
@@ -21,7 +19,6 @@ public final class ChannelMessageEvent extends Event {
     private final String message;
 
     public ChannelMessageEvent(CustomChannel channel, UUID senderUuid, String senderName, String message) {
-        super(!Bukkit.isPrimaryThread());
         this.channel = channel;
         this.senderUuid = senderUuid;
         this.senderName = senderName;

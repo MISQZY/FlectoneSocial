@@ -73,7 +73,7 @@ class PlaceholderAPIHookTest {
         core.channels().createChannel(alice, "Alice", "Builders", "BLD", null, true);
         core.friends().setChatMode(alice, "Alice", ChatMode.CHANNEL, "Builders");
 
-        var api = new FlectoneSocialAPIImpl(core, Set.of(bob)::contains);
+        var api = new FlectoneSocialAPIImpl(core, (v, f) -> Set.of(bob).contains(f), alice::equals);
         var hook = new PlaceholderAPIHook(api);
 
         assertEquals("1", hook.resolve(alice, "friends_count"));
@@ -85,6 +85,8 @@ class PlaceholderAPIHookTest {
         assertEquals("Builders", hook.resolve(alice, "channel"));
         assertEquals("BLD", hook.resolve(alice, "channel_tag"));
         assertEquals("CHANNEL", hook.resolve(alice, "chat_mode"));
+        assertEquals("true", hook.resolve(alice, "voice_in"));
+        assertEquals("false", hook.resolve(bob, "voice_in"));
         assertNull(hook.resolve(alice, "unknown_key"));
     }
 

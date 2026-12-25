@@ -78,10 +78,29 @@ public final class FlectonePulseLifecycleHook implements Listener {
     private int polls;
 
     public static FlectonePulseLifecycleHook start(JavaPlugin plugin, BukkitGlobalScheduler scheduler, Callbacks callbacks) {
-        RuntimeBridge live = new LiveRuntimeBridge(plugin, scheduler);
+        LiveRuntimeBridge live = new LiveRuntimeBridge(plugin, scheduler);
         FlectonePulseLifecycleHook hook = new FlectonePulseLifecycleHook(live, callbacks);
         hook.init();
         return hook;
+    }
+
+    /**
+     * Prepares the lifecycle hook during {@link JavaPlugin#onLoad()} so a single {@link PulseBridge}
+     * listener captures {@code EnableEvent(INIT)} without registering a second duplicate listener on enable.
+     */
+    public static FlectonePulseLifecycleHook prepareEarly(JavaPlugin plugin, Callbacks callbacks) {
+        LiveRuntimeBridge live = new LiveRuntimeBridge(plugin, null);
+        FlectonePulseLifecycleHook hook = new FlectonePulseLifecycleHook(live, callbacks);
+        hook.ensurePulseListenerRegistered();
+        return hook;
+    }
+
+    /** Activates Bukkit event listeners and initial attach/poll after {@link #prepareEarly}. */
+    public void activate(BukkitGlobalScheduler scheduler) {
+        if (bridge instanceof LiveRuntimeBridge live) {
+            live.setScheduler(scheduler);
+        }
+        init();
     }
 
     FlectonePulseLifecycleHook(RuntimeBridge bridge, Callbacks callbacks) {
@@ -90,11 +109,14 @@ public final class FlectonePulseLifecycleHook implements Listener {
     }
 
     void init() {
-        bridge.registerBukkitEvents(this);
+        synchronized (lifecycleLock) {
+            if (disabled) return;
+            bridge.registerBukkitEvents(this);
+        }
         if (!tryAttach() && bridge.isPulsePluginEnabled()) {
             bridge.logger().info("FlectonePulse is enabled but not ready yet; waiting for EnableEvent(READY)...");
             startPolling();
-        } else if (!attached.get()) {
+        } else if (!attached.get() && !disabled) {
             bridge.logger().warning("FlectonePulse is not enabled yet; waiting for it to enable before activating FlectoneSocial.");
         }
     }
@@ -233,10 +255,14 @@ public final class FlectonePulseLifecycleHook implements Listener {
 
     private static final class LiveRuntimeBridge implements RuntimeBridge {
         private final JavaPlugin plugin;
-        private final BukkitGlobalScheduler scheduler;
+        private volatile BukkitGlobalScheduler scheduler;
 
         private LiveRuntimeBridge(JavaPlugin plugin, BukkitGlobalScheduler scheduler) {
             this.plugin = plugin;
+            this.scheduler = scheduler;
+        }
+
+        private void setScheduler(BukkitGlobalScheduler scheduler) {
             this.scheduler = scheduler;
         }
 
@@ -263,12 +289,33 @@ public final class FlectonePulseLifecycleHook implements Listener {
 
         @Override
         public boolean registerPulseListener(FlectonePulseLifecycleHook owner) {
-            if (!isPulsePluginEnabled()) return false;
-            return PulseBridge.register(owner);
+            // During onLoad() FlectonePulse may already be loaded (ready) even before PluginEnableEvent fires
+            try {
+                return PulseBridge.register(owner);
+            } catch (RuntimeException | LinkageError e) {
+                return false;
+            }
         }
 
-        @Override public void runGlobal(Runnable task) { scheduler.runGlobal(task); }
-        @Override public ScheduledTask runGlobalTimer(Runnable task, long d, long p) { return scheduler.runGlobalTimer(task, d, p); }
+        @Override
+        public void runGlobal(Runnable task) {
+            BukkitGlobalScheduler active = this.scheduler;
+            if (active != null) {
+                active.runGlobal(task);
+            } else {
+                task.run();
+            }
+        }
+
+        @Override
+        public ScheduledTask runGlobalTimer(Runnable task, long d, long p) {
+            BukkitGlobalScheduler active = this.scheduler;
+            return active != null ? active.runGlobalTimer(task, d, p) : new ScheduledTask() {
+                @Override public void cancel() {}
+                @Override public boolean isCancelled() { return true; }
+            };
+        }
+
         @Override public void registerBukkitEvents(Listener listener) { Bukkit.getPluginManager().registerEvents(listener, plugin); }
         @Override public void unregisterBukkitEvents(Listener listener) { HandlerList.unregisterAll(listener); }
         @Override public Logger logger() { return plugin.getLogger(); }
@@ -278,6 +325,8 @@ public final class FlectonePulseLifecycleHook implements Listener {
     public static final class PulseBridge implements PulseListener {
 
         private final WeakReference<FlectonePulseLifecycleHook> owner;
+        private volatile EnableEvent lastEnableEvent;
+        private volatile ReloadEvent lastReloadEvent;
 
         private PulseBridge(FlectonePulseLifecycleHook owner) {
             this.owner = new WeakReference<>(owner);
@@ -301,6 +350,9 @@ public final class FlectonePulseLifecycleHook implements Listener {
 
         @Pulse(priority = Event.Priority.MONITOR)
         public Event onEnable(EnableEvent event) {
+            // FlectonePulse may re-register permanent listeners registered during onLoad(); dedup per event instance
+            if (event == null || event == lastEnableEvent) return event;
+            lastEnableEvent = event;
             try {
                 FlectonePulseLifecycleHook hook = owner.get();
                 if (hook != null && !hook.disabled) {
@@ -318,6 +370,8 @@ public final class FlectonePulseLifecycleHook implements Listener {
 
         @Pulse(priority = Event.Priority.MONITOR)
         public Event onReload(ReloadEvent event) {
+            if (event == null || event == lastReloadEvent) return event;
+            lastReloadEvent = event;
             try {
                 FlectonePulseLifecycleHook hook = owner.get();
                 if (hook != null && !hook.disabled && event.type() == ReloadEvent.Type.END) {

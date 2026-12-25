@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiPredicate;
 import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
 
 /**
  * Default {@link FlectoneSocialAPI} implementation backed by {@link SocialCore}.
@@ -23,14 +24,15 @@ import java.util.function.Predicate;
 public final class FlectoneSocialAPIImpl implements FlectoneSocialAPI {
 
     private final SocialCore core;
-    private final BiPredicate<UUID, UUID> visibleOnlineCheck;
+    private final ToIntFunction<UUID> onlineFriendsCounter;
+    private final Predicate<UUID> voiceCheck;
 
     public FlectoneSocialAPIImpl(SocialCore core) {
-        this(core, (viewer, friend) -> Bukkit.getPlayer(friend) != null);
+        this(core, (viewer, friend) -> Bukkit.getPlayer(friend) != null, ignored -> false);
     }
 
     public FlectoneSocialAPIImpl(SocialCore core, Predicate<UUID> onlineCheck) {
-        this(core, (viewer, friend) -> onlineCheck.test(friend));
+        this(core, (viewer, friend) -> onlineCheck.test(friend), ignored -> false);
     }
 
     /**
@@ -38,8 +40,27 @@ public final class FlectoneSocialAPIImpl implements FlectoneSocialAPI {
      *                           is online and visible (vanish-aware) to {@code viewerUuid}
      */
     public FlectoneSocialAPIImpl(SocialCore core, BiPredicate<UUID, UUID> visibleOnlineCheck) {
+        this(core, visibleOnlineCheck, ignored -> false);
+    }
+
+    public FlectoneSocialAPIImpl(SocialCore core, BiPredicate<UUID, UUID> visibleOnlineCheck, Predicate<UUID> voiceCheck) {
+        this(core, playerUuid -> {
+            int online = 0;
+            for (UUID friendUuid : core.friends().getCachedFriendUuids(playerUuid)) {
+                if (visibleOnlineCheck.test(playerUuid, friendUuid)) online++;
+            }
+            return online;
+        }, voiceCheck);
+    }
+
+    /**
+     * Constructs an API instance with a dedicated single-pass online-friends counter
+     * (e.g. {@code O(P)} scan over FlectonePulse's in-memory online players list).
+     */
+    public FlectoneSocialAPIImpl(SocialCore core, ToIntFunction<UUID> onlineFriendsCounter, Predicate<UUID> voiceCheck) {
         this.core = core;
-        this.visibleOnlineCheck = visibleOnlineCheck;
+        this.onlineFriendsCounter = onlineFriendsCounter == null ? ignored -> 0 : onlineFriendsCounter;
+        this.voiceCheck = voiceCheck == null ? ignored -> false : voiceCheck;
     }
 
     @Override
@@ -54,11 +75,8 @@ public final class FlectoneSocialAPIImpl implements FlectoneSocialAPI {
 
     @Override
     public int getOnlineFriendsCount(UUID playerUuid) {
-        int online = 0;
-        for (UUID friendUuid : core.friends().getCachedFriendUuids(playerUuid)) {
-            if (visibleOnlineCheck.test(playerUuid, friendUuid)) online++;
-        }
-        return online;
+        if (playerUuid == null) return 0;
+        return onlineFriendsCounter.applyAsInt(playerUuid);
     }
 
     @Override
@@ -92,5 +110,10 @@ public final class FlectoneSocialAPIImpl implements FlectoneSocialAPI {
     public Optional<String> getActiveChannelName(UUID playerUuid) {
         return core.friends().getCachedSettings(playerUuid)
                 .map(SocialSettings::activeChannelName);
+    }
+
+    @Override
+    public boolean isInVoiceGroup(UUID playerUuid) {
+        return playerUuid != null && voiceCheck.test(playerUuid);
     }
 }

@@ -6,6 +6,7 @@ import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.misqzy.flectonesocial.addon.bridge.RelationalPlaceholderFormatter;
 import org.misqzy.flectonesocial.addon.config.SocialMessageConfig;
 import org.misqzy.flectonesocial.bukkit.BuildVersion;
 import org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPI;
@@ -29,6 +30,7 @@ import java.util.function.Supplier;
  *     <li>{@code %flectonesocial_channel%}</li>
  *     <li>{@code %flectonesocial_channel_tag%}</li>
  *     <li>{@code %flectonesocial_chat_mode%}</li>
+ *     <li>{@code %flectonesocial_voice_in%}</li>
  *     <li>{@code %rel_flectonesocial_same_party%} (configurable via {@code placeholders.same_party})</li>
  *     <li>{@code %rel_flectonesocial_same_party_bool%}</li>
  *     <li>{@code %rel_flectonesocial_same_friend%} (configurable via {@code placeholders.same_friend})</li>
@@ -37,15 +39,20 @@ import java.util.function.Supplier;
  */
 public final class PlaceholderAPIHook extends PlaceholderExpansion implements Relational {
 
-    private final FlectoneSocialAPI api;
+    private final Supplier<FlectoneSocialAPI> apiSupplier;
     private final Supplier<SocialMessageConfig> messageConfigSupplier;
 
     public PlaceholderAPIHook(FlectoneSocialAPI api) {
-        this(api, () -> null);
+        this(() -> api, () -> null);
     }
 
     public PlaceholderAPIHook(FlectoneSocialAPI api, Supplier<SocialMessageConfig> messageConfigSupplier) {
-        this.api = api;
+        this(() -> api, messageConfigSupplier);
+    }
+
+    public PlaceholderAPIHook(Supplier<FlectoneSocialAPI> apiSupplier,
+                              Supplier<SocialMessageConfig> messageConfigSupplier) {
+        this.apiSupplier = apiSupplier == null ? () -> null : apiSupplier;
         this.messageConfigSupplier = messageConfigSupplier == null ? () -> null : messageConfigSupplier;
     }
 
@@ -83,6 +90,8 @@ public final class PlaceholderAPIHook extends PlaceholderExpansion implements Re
 
     public String resolve(UUID uuid, String rawParams) {
         if (uuid == null || rawParams == null) return "";
+        FlectoneSocialAPI api = apiSupplier.get();
+        if (api == null) return "";
         String key = rawParams.trim().toLowerCase(Locale.ROOT);
         return switch (key) {
             case "friends_count" -> String.valueOf(api.getFriends(uuid).size());
@@ -100,39 +109,41 @@ public final class PlaceholderAPIHook extends PlaceholderExpansion implements Re
                     .map(CustomChannel::tag)
                     .orElse("");
             case "chat_mode" -> api.getChatMode(uuid).name();
+            case "voice_in" -> String.valueOf(api.isInVoiceGroup(uuid));
             default -> null;
         };
     }
 
     public String resolveRelational(UUID viewer, UUID target, String rawIdentifier) {
         if (viewer == null || target == null || rawIdentifier == null) return "";
+        FlectoneSocialAPI api = apiSupplier.get();
+        if (api == null) return "";
         String key = rawIdentifier.trim().toLowerCase(Locale.ROOT);
         return switch (key) {
-            case "same_party" -> resolveSameParty(viewer, target);
+            case "same_party" -> resolveSameParty(api, viewer, target);
             case "same_party_bool" -> String.valueOf(!viewer.equals(target) && api.areInSameParty(viewer, target));
-            case "same_friend" -> resolveSameFriend(viewer, target);
+            case "same_friend" -> resolveSameFriend(api, viewer, target);
             case "same_friend_bool" -> String.valueOf(!viewer.equals(target) && api.areFriends(viewer, target));
             default -> null;
         };
     }
 
-    private String resolveSameParty(UUID viewer, UUID target) {
-        SocialMessageConfig cfg = messageConfigSupplier.get();
-        if (cfg == null) return "";
-        SocialMessageConfig.SameParty sp = cfg.safePlaceholders().safeSameParty();
-        if (!sp.enable()) return "";
-        boolean matched = viewer.equals(target)
-                ? (sp.includeSelf() && api.getParty(viewer).isPresent())
-                : api.areInSameParty(viewer, target);
-        return matched ? sp.safeInParty() : sp.safeNotInParty();
+    private String resolveSameParty(FlectoneSocialAPI api, UUID viewer, UUID target) {
+        return RelationalPlaceholderFormatter.formatSameParty(
+                messageConfigSupplier.get(),
+                viewer,
+                target,
+                uuid -> api.getParty(uuid).isPresent(),
+                api::areInSameParty
+        );
     }
 
-    private String resolveSameFriend(UUID viewer, UUID target) {
-        SocialMessageConfig cfg = messageConfigSupplier.get();
-        if (cfg == null) return "";
-        SocialMessageConfig.SameFriend sf = cfg.safePlaceholders().safeSameFriend();
-        if (!sf.enable()) return "";
-        boolean matched = !viewer.equals(target) && api.areFriends(viewer, target);
-        return matched ? sf.safeIsFriend() : sf.safeNotFriend();
+    private String resolveSameFriend(FlectoneSocialAPI api, UUID viewer, UUID target) {
+        return RelationalPlaceholderFormatter.formatSameFriend(
+                messageConfigSupplier.get(),
+                viewer,
+                target,
+                api::areFriends
+        );
     }
 }

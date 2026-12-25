@@ -12,11 +12,13 @@ import org.misqzy.flectonesocial.addon.bridge.PulseLimitResolver;
 import org.misqzy.flectonesocial.bukkit.BukkitGlobalScheduler;
 import org.misqzy.flectonesocial.common.service.LimitResolver;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /**
  * Thread-safe Bukkit/LuckPerms-aware {@link LimitResolver} that snapshots
@@ -32,10 +34,60 @@ public final class BukkitPermissionLimitResolver implements LimitResolver, Liste
     private record CachedLimits(Integer friends, Integer partySize, Integer channels) {}
 
     private final LimitResolver fallback;
+    private final BukkitGlobalScheduler globalScheduler;
     private final Map<UUID, CachedLimits> cache = new ConcurrentHashMap<>();
+    private volatile Runnable luckPermsUnsubscribe;
 
     public BukkitPermissionLimitResolver(LimitResolver fallback) {
+        this(fallback, null);
+    }
+
+    public BukkitPermissionLimitResolver(LimitResolver fallback, BukkitGlobalScheduler globalScheduler) {
         this.fallback = fallback == null ? LimitResolver.DEFAULT : fallback;
+        this.globalScheduler = globalScheduler;
+    }
+
+    /** Subscribes reflectively to LuckPerms {@code UserDataRecalculateEvent} if LuckPerms is installed. */
+    public void hookLuckPermsIfPresent() {
+        if (luckPermsUnsubscribe != null) return;
+        this.luckPermsUnsubscribe = LuckPermsBridge.trySubscribe(this::onLuckPermsRecalculate);
+    }
+
+    public void close() {
+        Runnable unsub = this.luckPermsUnsubscribe;
+        this.luckPermsUnsubscribe = null;
+        if (unsub != null) {
+            try {
+                unsub.run();
+            } catch (RuntimeException | LinkageError ignored) {
+                // Best-effort cleanup
+            }
+        }
+        cache.clear();
+    }
+
+    private void onLuckPermsRecalculate(UUID uuid) {
+        if (uuid == null) return;
+        // Invalidate immediately so stale cache is never served, then refresh on the player's tick thread
+        cache.remove(uuid);
+        if (globalScheduler == null) return;
+        if (BukkitGlobalScheduler.isFolia()) {
+            Player player = Bukkit.getPlayer(uuid);
+            if (player != null) {
+                globalScheduler.runEntity(player, () -> {
+                    if (player.isOnline()) {
+                        refresh(player);
+                    }
+                });
+            }
+        } else {
+            globalScheduler.runGlobal(() -> {
+                Player player = Bukkit.getPlayer(uuid);
+                if (player != null && player.isOnline()) {
+                    refresh(player);
+                }
+            });
+        }
     }
 
     public void refresh(Player player) {
@@ -44,6 +96,16 @@ public final class BukkitPermissionLimitResolver implements LimitResolver, Liste
     }
 
     public void refreshAllOnline() {
+        if (BukkitGlobalScheduler.isFolia() && globalScheduler != null) {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                globalScheduler.runEntity(player, () -> {
+                    if (player.isOnline()) {
+                        refresh(player);
+                    }
+                });
+            }
+            return;
+        }
         for (Player player : Bukkit.getOnlinePlayers()) {
             refresh(player);
         }
@@ -129,5 +191,49 @@ public final class BukkitPermissionLimitResolver implements LimitResolver, Liste
                 PulseLimitResolver.resolveFromPermissionNodes(granted, PulseLimitResolver.PARTY_SIZE_PREFIX),
                 PulseLimitResolver.resolveFromPermissionNodes(granted, PulseLimitResolver.CHANNELS_PREFIX)
         );
+    }
+
+    /** Zero-dependency reflective bridge to LuckPerms {@code UserDataRecalculateEvent}. */
+    private static final class LuckPermsBridge {
+        private LuckPermsBridge() {}
+
+        static Runnable trySubscribe(Consumer<UUID> onUserRecalculated) {
+            try {
+                Class<?> providerClass = Class.forName("net.luckperms.api.LuckPermsProvider");
+                Object lp = providerClass.getMethod("get").invoke(null);
+                Object eventBus = lp.getClass().getMethod("getEventBus").invoke(lp);
+                Class<?> eventClass = Class.forName("net.luckperms.api.event.user.UserDataRecalculateEvent");
+                Method getUser = eventClass.getMethod("getUser");
+                Class<?> userClass = Class.forName("net.luckperms.api.model.user.User");
+                Method getUniqueId = userClass.getMethod("getUniqueId");
+
+                Consumer<Object> handler = event -> {
+                    try {
+                        Object user = getUser.invoke(event);
+                        if (user != null) {
+                            Object uuid = getUniqueId.invoke(user);
+                            if (uuid instanceof UUID id) {
+                                onUserRecalculated.accept(id);
+                            }
+                        }
+                    } catch (ReflectiveOperationException | RuntimeException ignored) {
+                        // Ignore reflection failure
+                    }
+                };
+
+                Method subscribe = eventBus.getClass().getMethod("subscribe", Class.class, Consumer.class);
+                Object subscription = subscribe.invoke(eventBus, eventClass, handler);
+                Method closeMethod = subscription.getClass().getMethod("close");
+                return () -> {
+                    try {
+                        closeMethod.invoke(subscription);
+                    } catch (ReflectiveOperationException | RuntimeException ignored) {
+                        // Best-effort unsubscribe
+                    }
+                };
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
     }
 }

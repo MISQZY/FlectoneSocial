@@ -1,6 +1,8 @@
 package org.misqzy.flectonesocial.bukkit;
 
 import org.bukkit.Bukkit;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -50,6 +52,19 @@ public final class BukkitGlobalScheduler {
         }
     }
 
+    /**
+     * Runs {@code task} on the player's owning region thread on Folia (via {@code Entity#getScheduler}),
+     * or on the main server thread on Paper/Spigot.
+     */
+    public void runEntity(Player player, Runnable task) {
+        if (player == null || task == null || !plugin.isEnabled()) return;
+        if (FOLIA != null) {
+            FOLIA.runEntity(plugin, player, task);
+            return;
+        }
+        runGlobal(task);
+    }
+
     public ScheduledTask runGlobalTimer(Runnable task, long delayMillis, long periodMillis) {
         if (!plugin.isEnabled()) return noopTask();
         long delayTicks = Math.max(1L, delayMillis / MILLIS_PER_TICK);
@@ -80,16 +95,21 @@ public final class BukkitGlobalScheduler {
         private final Method isGlobalTickThread;
         private final Method run;
         private final Method runAtFixedRate;
+        private final Method getEntityScheduler;
+        private final Method entityRun;
         private final Method cancelTask;
         private final Method isCancelledTask;
 
         private FoliaBridge(Method getGlobalScheduler, Method isGlobalTickThread,
                             Method run, Method runAtFixedRate,
+                            Method getEntityScheduler, Method entityRun,
                             Method cancelTask, Method isCancelledTask) {
             this.getGlobalScheduler = getGlobalScheduler;
             this.isGlobalTickThread = isGlobalTickThread;
             this.run = run;
             this.runAtFixedRate = runAtFixedRate;
+            this.getEntityScheduler = getEntityScheduler;
+            this.entityRun = entityRun;
             this.cancelTask = cancelTask;
             this.isCancelledTask = isCancelledTask;
         }
@@ -102,10 +122,13 @@ public final class BukkitGlobalScheduler {
                 Class<?> schedulerClass = getGlobal.getReturnType();
                 Method run = schedulerClass.getMethod("run", Plugin.class, Consumer.class);
                 Method runTimer = schedulerClass.getMethod("runAtFixedRate", Plugin.class, Consumer.class, long.class, long.class);
+                Method getEntitySched = Entity.class.getMethod("getScheduler");
+                Class<?> entitySchedClass = getEntitySched.getReturnType();
+                Method entityRun = entitySchedClass.getMethod("run", Plugin.class, Consumer.class, Runnable.class);
                 Class<?> taskClass = runTimer.getReturnType();
                 Method cancel = taskClass.getMethod("cancel");
                 Method isCancelled = taskClass.getMethod("isCancelled");
-                return new FoliaBridge(getGlobal, isGlobal, run, runTimer, cancel, isCancelled);
+                return new FoliaBridge(getGlobal, isGlobal, run, runTimer, getEntitySched, entityRun, cancel, isCancelled);
             } catch (ReflectiveOperationException | RuntimeException e) {
                 return null;
             }
@@ -123,6 +146,15 @@ public final class BukkitGlobalScheduler {
             try {
                 Object scheduler = getGlobalScheduler.invoke(null);
                 run.invoke(scheduler, plugin, (Consumer<Object>) ignored -> task.run());
+            } catch (ReflectiveOperationException ignored) {
+                // Best effort
+            }
+        }
+
+        void runEntity(Plugin plugin, Player player, Runnable task) {
+            try {
+                Object entityScheduler = getEntityScheduler.invoke(player);
+                entityRun.invoke(entityScheduler, plugin, (Consumer<Object>) ignored -> task.run(), null);
             } catch (ReflectiveOperationException ignored) {
                 // Best effort
             }
