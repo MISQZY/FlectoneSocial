@@ -44,9 +44,10 @@
 | Нативный аддон FlectonePulse 1.16.0+ (`@Addon`, `AddonConfigRegistry`, `EnableEvent(INIT)`) | ✅ | ❌ |
 | Штатная регистрация чатов `party`, `friends`, `channel` в `message.yml → chat.types` и `/chatsetting` | ✅ | ❌ |
 | Полностью асинхронный SQL (H2, MySQL, MariaDB через HikariCP + Libby) | ✅ | ⚠️ |
-| Межсерверная синхронизация через Proxy/Redis FlectonePulse (без доп. плагина на прокси!) | ✅ | ❌ |
+| Межсерверная синхронизация через Proxy/Redis FlectonePulse (без доп. плагина на прокси, бесшовные переходы!) | ✅ | ❌ |
 | Работает на Paper, Spigot, Folia, Fabric, NeoForge, Sponge и Hytale | ✅ | ❌ |
 | Из коробки уважает Mute, Ignore, Vanish и `/spy` из FlectonePulse | ✅ | ❌ |
+| Опциональная интеграция с **Simple Voice Chat** (войс-группы для пати и каналов) | ✅ | ❌ |
 | Локализация под язык игрока (`ru_ru` / `en_us`) и настраиваемые роли | ✅ | ❌ |
 | Нативные списки FlectonePulse (`▋`, `← Страница: X/Y →`, `<target>`) и Brigadier Tab-Complete | ✅ | ⚠️ |
 | Реляционные теги `<same_party>` / `<same_friend>` (с поддержкой `<fcolor:N>`) и PAPI `%rel_*%` | ✅ | ❌ |
@@ -68,6 +69,7 @@
 | **Где лежат `storage.yml` и БД H2** | `FlectonePulse/addons/flectonesocial/` | `plugins/FlectoneSocial/` |
 | **Друзья, группы, каналы, штатные чаты, кросс-сервер, теги `<party_name>` / `<same_party>`** | ✅ Полностью идентично | ✅ Полностью идентично |
 | **`PlaceholderAPI` (`%flectonesocial_*%` и `%rel_flectonesocial_*%`)** | ❌ Нет (не зависит от Bukkit) | ✅ Есть |
+| **Интеграция с Simple Voice Chat (`/party voice`, `/channel voice`, авто-вход)** | ❌ Нет | ✅ Есть (`softdepend`) |
 | **Bukkit Public API (`ServicesManager`) и Bukkit-события** | ❌ Нет | ✅ Есть (для интеграции с другими плагинами) |
 | **Динамические лимиты LuckPerms** | По заданным ступеням в `config.yml` + `.unlimited` | **Любое произвольное число** (`flectonesocial.friends.limit.137`) через `Player#getEffectivePermissions()` |
 | **Ожидание позднего старта / перезапуска Pulse** | Управляется напрямую FlectonePulse | Надёжный `FlectonePulseLifecycleHook` (Folia-ready, переживает рестарты и релоады) |
@@ -82,7 +84,7 @@
 
 * **Java 21+**
 * **FlectonePulse 1.16.0+** (с официальным Addon API)
-* *(Опционально для Bukkit-сборки)* **PlaceholderAPI 2.12+** и **LuckPerms**
+* *(Опционально для Bukkit-сборки)* **PlaceholderAPI 2.12+**, **LuckPerms** и **Simple Voice Chat 2.6+**
 
 ---
 
@@ -92,7 +94,7 @@ FlectoneSocial интегрируется в штатную структуру �
 
 | Файл и секция | Назначение |
 |---|---|
-| `FlectonePulse/config.yml` → `addons.flectonesocial` | Основные переключатели, `proxy_sync`, хуки модерации (`respect_mutes`, `respect_ignores`, `respect_vanish`, `spy_social_chat`), ступени лимитов и лимиты друзей/групп/каналов |
+| `FlectonePulse/config.yml` → `addons.flectonesocial` | Основные переключатели, `proxy_sync`, хуки модерации (`respect_mutes`, `respect_ignores`, `respect_vanish`, `spy_social_chat`), ступени лимитов, лимиты друзей/групп/каналов и настройки `voice` (`enable`, `auto_join_party`, `group_type`, `hidden_groups`) |
 | `FlectonePulse/message.yml` → `chat.types.{party, friends, channel}` | **Штатные чаты FlectonePulse**: `enable`, `trigger` (`@p`, `@f`, `#`), `priority`, `range`, `destination`, `cooldown`, `sound`, `null_receiver` |
 | `FlectonePulse/message.yml` → `addons.flectonesocial` | Назначение отправки ответов/уведомлений и опциональные реляционные теги (`placeholders.same_party`, `placeholders.same_friend`) |
 | `FlectonePulse/command.yml` → `addons.flectonesocial` и `chatsetting.menu.chat.types` | Алиасы команд, размер страниц списков (`per_page`) и пункты чатов в GUI `/chatsetting` (`party`, `friends`, `channel`) |
@@ -122,7 +124,8 @@ FlectoneSocial интегрируется в штатную структуру �
 ### 🎉 Группы (`/party`, `/p`)
 | Команда / триггер | Описание |
 |---|---|
-| `/party create [название]` | Создать временную группу |
+| `/party create [название]` | Создать группу (поддерживает кириллицу/Unicode и названия из нескольких слов) |
+| `/party rename <название>` | Переименовать группу (только лидер; синхронизируется по сети и обновляет войс-группу) |
 | `/party invite <игрок>` / `accept [игрок]` | Пригласить игрока или принять приглашение |
 | `/party open` / `/party join <лидер>` | Открыть/закрыть свободный вход в группу без приглашения |
 | `/party [list] [страница]` | Состав группы (`size/max`) с пагинацией, локализованными ролями и кнопками лидера (`↑`/`↓`, `★`, `✕`) |
@@ -130,13 +133,15 @@ FlectoneSocial интегрируется в штатную структуру �
 | `/party kick <игрок>` / `transfer <игрок>` | Исключить участника или передать лидерство |
 | `/party leave` / `disband` | Покинуть группу (лидер передаётся автоматически) или распустить её |
 | `/party chat [текст]` / `@p <текст>` / `/chatsetting` | Написать в чат группы или переключить штатный чат `party` |
+| `/party voice` | Подключиться / отключиться от войс-группы пати в Simple Voice Chat (Bukkit-сборка) |
 
-> Пустые оффлайн-группы автоматически распускаются спустя `parties.disband_empty_seconds` (проверка каждые 15 сек).
+> Активные группы сохраняются в SQL при переходах между серверами прокси (включая пустые бэкенды) и автоматически распускаются спустя `parties.disband_empty_seconds`, когда все участники вышли (проверка каждые 15 сек).
 
 ### 🏠 Пользовательские каналы (`/channel`, `/ch`, `/room`)
 | Команда / триггер | Описание |
 |---|---|
 | `/channel create <имя> [тег] [пароль]` | Создать постоянный канал в БД (поддерживает кириллицу и Unicode, опционально пароль PBKDF2-HMAC-SHA256) |
+| `/channel rename <имя> <новоеИмя> [новыйТег]` | Переименовать канал и опционально сменить тег (только владелец; активный канал участников обновляется автоматически) |
 | `/channel join <имя> [пароль]` / `leave <имя>` | Войти или выйти из канала (приглашение позволяет войти в приватный/запароленный канал) |
 | `/channel [list] [страница]` | Список публичных каналов с пагинацией и кнопками `[Войти]` / `[Чат]` / `[Инфо]` |
 | `/channel info <имя>` | Показать владельца, тег, доступ и список участников с локализованными ролями |
@@ -146,6 +151,7 @@ FlectoneSocial интегрируется в штатную структуру �
 | `/channel visibility <имя>` / `password <имя> [пароль]` | Переключить публичность или изменить/снять пароль |
 | `/channel delete <имя>` | Удалить канал (владелец или `flectonesocial.admin`) |
 | `/channel chat <имя> [текст]` / `#<имя> <текст>` / `/chatsetting` | Написать в канал или переключить штатный чат `channel` |
+| `/channel voice <имя>` | Подключиться / отключиться от войс-группы канала в Simple Voice Chat (учитывает членство и мут) |
 
 ### 🛠️ Администрирование (`/flectonesocial`, `/fsocial`)
 | Команда | Описание |
@@ -210,6 +216,18 @@ placeholders:
 * Сервис в `Bukkit.getServicesManager()`: `org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPI`
 * События: `FriendAddEvent`, `FriendRemoveEvent`, `PartyCreateEvent`, `PartyDisbandEvent`, `PartyMemberJoinEvent`, `PartyMemberLeaveEvent`, `ChannelCreateEvent`, `ChannelDeleteEvent`, `ChannelMessageEvent`
 
+### Интеграция с Simple Voice Chat (Bukkit-сборка, опциональный `softdepend`)
+Если на сервере установлен Simple Voice Chat (`voicechat`), участники могут подключаться к управляемым войс-группам своей пати (`/party voice`) или канала (`/channel voice <канал>`). Группы защищены от посторонних (`JoinGroupEvent`), автоматически переименовываются и очищаются при `rename`/`kick`/`mute`/`leave`/`disband`/`delete`, а при `auto_join_party: true` участники автоматически подключаются к войсу пати при создании/вступлении и при переходе между серверами:
+
+```yaml
+# FlectonePulse/config.yml → addons.flectonesocial.voice
+voice:
+  enable: true
+  auto_join_party: false
+  group_type: OPEN      # OPEN | NORMAL | ISOLATED
+  hidden_groups: true
+```
+
 ---
 
 ## 🏗️ Архитектура и сборка
@@ -218,8 +236,8 @@ placeholders:
 FlectoneSocial/
 ├── assets/            # Логотип и графические ассеты аддона (assets/logo.png)
 ├── core/              # Чистая Java 21 библиотека: домены, сервисы, SQL (H2/MySQL/MariaDB), SyncMessageCodec, SocialCore DI
-├── pulse-addon/       # Standalone-аддон FlectonePulse 1.16.0 (@Addon, AddonInitializer, PulseChatRegistrar, Cloud-команды, слушатели)
-└── minecraft/bukkit/  # Bukkit/Paper/Folia-обёртка (EarlyInitListener, LifecycleHook, PlaceholderAPI, LuckPerms resolver, Bukkit API/Events)
+├── pulse-addon/       # Standalone-аддон FlectonePulse 1.16.0 (@Addon, AddonInitializer, PulseChatRegistrar, Cloud-команды, VoiceBridge, слушатели)
+└── minecraft/bukkit/  # Bukkit/Paper/Folia-обёртка (EarlyInitListener, LifecycleHook, PlaceholderAPI, SimpleVoiceChatHook, LuckPerms resolver, Bukkit API/Events)
 ```
 
 Требуется Java 21 (`net.flectone.pulse:api:1.16.0` автоматически подтягивается из Maven Central):
