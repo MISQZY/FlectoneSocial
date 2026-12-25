@@ -8,6 +8,13 @@ import net.flectone.pulse.dispatcher.MessageDispatcher;
 import net.flectone.pulse.library.adventure.text.Component;
 import net.flectone.pulse.library.adventure.text.minimessage.tag.Tag;
 import net.flectone.pulse.library.adventure.text.minimessage.tag.resolver.TagResolver;
+import net.flectone.pulse.library.cloud.cloud.Command;
+import net.flectone.pulse.library.cloud.cloud.CommandManager;
+import net.flectone.pulse.library.cloud.cloud.execution.ExecutionCoordinator;
+import net.flectone.pulse.library.cloud.cloud.internal.CommandRegistrationHandler;
+import net.flectone.pulse.library.cloud.cloud.parser.ArgumentParseResult;
+import net.flectone.pulse.library.cloud.cloud.parser.standard.StringParser;
+import net.flectone.pulse.library.cloud.cloud.suggestion.Suggestion;
 import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.model.event.Event;
 import net.flectone.pulse.model.event.EventMetadata;
@@ -21,6 +28,10 @@ import net.flectone.pulse.module.command.spy.SpyModule;
 import net.flectone.pulse.module.message.chat.model.Chat;
 import net.flectone.pulse.module.message.chat.model.ChatMessageContext;
 import net.flectone.pulse.pipeline.MessagePipeline;
+import net.flectone.pulse.parser.string.MessageParser;
+import net.flectone.pulse.parser.string.SingleMessageParser;
+import net.flectone.pulse.platform.adapter.PlatformPlayerAdapter;
+import net.flectone.pulse.platform.registry.CommandRegistry;
 import net.flectone.pulse.platform.registry.ProxyRegistry;
 import net.flectone.pulse.platform.sender.ProxySender;
 import net.flectone.pulse.service.FPlayerService;
@@ -33,10 +44,12 @@ import org.misqzy.flectonesocial.addon.bridge.PulseLimitResolver;
 import org.misqzy.flectonesocial.addon.bridge.PulseMessageSender;
 import org.misqzy.flectonesocial.addon.bridge.PulseProxyMessenger;
 import org.misqzy.flectonesocial.addon.bridge.SocialChatDispatcher;
+import org.misqzy.flectonesocial.addon.command.SocialCommands;
 import org.misqzy.flectonesocial.addon.config.SocialAddonConfig;
 import org.misqzy.flectonesocial.addon.config.SocialCommandConfig;
 import org.misqzy.flectonesocial.addon.config.SocialLocalization;
 import org.misqzy.flectonesocial.addon.config.SocialMessageConfig;
+import org.misqzy.flectonesocial.addon.config.SocialPermissionConfig;
 import org.misqzy.flectonesocial.addon.listener.PulseSocialListener;
 import org.misqzy.flectonesocial.common.config.SocialFeatureConfig;
 import org.misqzy.flectonesocial.common.config.StorageConfig;
@@ -152,7 +165,8 @@ class PulseAddonIntegrationTest {
         PulseProxyMessenger messenger = new PulseProxyMessenger(Logger.getLogger("ProxyTest"));
         ProxyRegistry registry = proxy(ProxyRegistry.class, (m, args) -> "hasEnabledProxy".equals(m.getName()));
         ProxySender sender = proxy(ProxySender.class, (m, args) -> null);
-        FPlayerService players = proxy(FPlayerService.class, (m, args) -> FPlayer.UNKNOWN);
+        FPlayerService players = proxy(FPlayerService.class, (m, args) ->
+                "getFPlayer".equals(m.getName()) ? FPlayer.UNKNOWN : null);
         messenger.attach(registry, sender, players);
 
         AtomicReference<SyncMessage> received = new AtomicReference<>();
@@ -193,8 +207,10 @@ class PulseAddonIntegrationTest {
         core.parties().createParty(aliceId, "Alice", "Squad");
 
         FPlayerService players = proxy(FPlayerService.class, (m, args) -> {
-            if ("getFPlayer".equals(m.getName()) && aliceId.equals(args[0])) return alice;
-            return FPlayer.UNKNOWN;
+            if ("getFPlayer".equals(m.getName())) {
+                return aliceId.equals(args[0]) ? alice : FPlayer.UNKNOWN;
+            }
+            return null;
         });
 
         AtomicBoolean spyCalled = new AtomicBoolean();
@@ -289,11 +305,12 @@ class PulseAddonIntegrationTest {
         core.friends().acceptRequest(bobId, "Bob", aliceId);
 
         Map<UUID, FPlayer> playersMap = Map.of(aliceId, alice, bobId, bob);
-        FPlayerService players = proxy(FPlayerService.class, (m, args) -> {
-            if ("getFPlayer".equals(m.getName()) && args[0] instanceof UUID u) {
-                return playersMap.getOrDefault(u, FPlayer.UNKNOWN);
-            }
-            return FPlayer.UNKNOWN;
+        FPlayerService players = proxy(FPlayerService.class, (m, args) -> switch (m.getName()) {
+            case "getFPlayer" -> args[0] instanceof UUID u
+                    ? playersMap.getOrDefault(u, FPlayer.UNKNOWN)
+                    : FPlayer.UNKNOWN;
+            case "getPlatformFPlayers" -> List.of(alice);
+            default -> null;
         });
 
         AtomicBoolean switching = new AtomicBoolean(true);
@@ -320,7 +337,7 @@ class PulseAddonIntegrationTest {
         chatDispatcher.attach(players, null, null, null);
 
         PulseSocialListener listener = new PulseSocialListener(
-                core, chatDispatcher, players, null, switchService, proxyRegistry, null, () -> msgCfg);
+                core, chatDispatcher, players, null, switchService, proxyRegistry, null, null, () -> msgCfg);
 
         // 1. Server switch quit (isSwitching=true) must NOT notify friends offline
         listener.onPlayerQuit(new PlayerQuitEvent(alice));
@@ -346,6 +363,147 @@ class PulseAddonIntegrationTest {
         switching.set(false);
         listener.onPlayerQuit(new PlayerQuitEvent(alice));
         assertEquals(2, dispatches.get());
+    }
+
+    @Test
+    void commandsRegisterOncePerRootAcceptCyrillicAndProvideSuggestions() {
+        UUID aliceId = UUID.randomUUID();
+        UUID bobId = UUID.randomUUID();
+        FPlayer alice = fakePlayer(aliceId, "Alice", true);
+        FPlayer bob = fakePlayer(bobId, "Bob", true);
+        core.friends().loadPlayer(aliceId, "Alice");
+        core.friends().loadPlayer(bobId, "Bob");
+
+        FPlayerService players = proxy(FPlayerService.class, (m, args) -> switch (m.getName()) {
+            case "getFPlayer" -> {
+                if (aliceId.equals(args[0]) || "Alice".equals(args[0])) yield alice;
+                if (bobId.equals(args[0]) || "Bob".equals(args[0])) yield bob;
+                yield FPlayer.UNKNOWN;
+            }
+            case "getOnlineFPlayers" -> List.of(alice, bob);
+            default -> null;
+        });
+
+        PermissionChecker checker = proxy(PermissionChecker.class, (m, args) -> "check".equals(m.getName()));
+        ProxyRegistry proxyRegistry = proxy(ProxyRegistry.class, (m, args) -> false);
+        MessageDispatcher dispatcher = proxy(MessageDispatcher.class, (m, args) -> null);
+        MessagePipeline pipeline = proxy(MessagePipeline.class, (m, args) -> TagResolver.empty());
+
+        AddonConfig<SocialAddonConfig> addonCfg = fakeAddonConfig(new SocialAddonConfig(true, true, null, null, null, null, null));
+        AddonConfig<SocialMessageConfig> msgCfg = fakeAddonConfig(new SocialMessageConfig(true, null, null, null));
+        AddonConfig<SocialCommandConfig> cmdCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
+        AddonConfig<SocialPermissionConfig> permCfg = fakeAddonConfig(new SocialPermissionConfig(null, null, null, null, null));
+        @SuppressWarnings("unchecked")
+        AddonLocalization<SocialLocalization> loc = (AddonLocalization<SocialLocalization>) proxy(AddonLocalization.class, (m, args) -> null);
+
+        PulseMessageSender messageSender = new PulseMessageSender(msgCfg, cmdCfg, loc);
+        messageSender.attach(dispatcher, pipeline, null);
+        SocialChatDispatcher chatDispatcher = new SocialChatDispatcher(core, messageSender);
+        chatDispatcher.attach(players, null, null, null);
+
+        StringParser<FPlayer> cloudSingle = new StringParser<>(StringParser.StringMode.SINGLE);
+        StringParser<FPlayer> cloudGreedy = new StringParser<>(StringParser.StringMode.GREEDY);
+        SingleMessageParser singleParser = cloudSingle::parse;
+        MessageParser greedyParser = cloudGreedy::parse;
+
+        CommandManager<FPlayer> manager = new CommandManager<>(
+                ExecutionCoordinator.simpleCoordinator(),
+                CommandRegistrationHandler.nullCommandRegistrationHandler()) {
+            @Override
+            public boolean hasPermission(FPlayer sender, String permission) {
+                return true;
+            }
+        };
+
+        // Emulate FlectonePulse's CommandRegistryImpl: rejects duplicate registerCommand for the same root!
+        Set<String> registeredRootNames = new java.util.HashSet<>();
+        CommandRegistry registry = proxy(CommandRegistry.class, (m, args) -> {
+            if ("registerCommand".equals(m.getName())) {
+                @SuppressWarnings("unchecked")
+                var fn = (java.util.function.Function<CommandManager<FPlayer>, Command.Builder<FPlayer>>) args[0];
+                Command<FPlayer> built = fn.apply(manager).build();
+                String rootName = built.rootComponent().name();
+                assertTrue(registeredRootNames.add(rootName),
+                        "CommandRegistryImpl ignores duplicate root registrations for: " + rootName);
+                manager.command(built);
+            }
+            return null;
+        });
+
+        SocialCommands commands = new SocialCommands(
+                core, messageSender, chatDispatcher, players, null, proxyRegistry, checker, pipeline,
+                null, null, singleParser, greedyParser, addonCfg, cmdCfg, permCfg, () -> {});
+        commands.registerAll(registry);
+
+        assertEquals(Set.of("friend", "party", "channel", "flectonesocial"), registeredRootNames);
+
+        // Execute Cyrillic multi-word party create
+        manager.commandExecutor().executeCommand(alice, "party create Моя крутая группа").join();
+        assertTrue(core.parties().getPartyOf(aliceId).isPresent());
+        assertEquals("Моя крутая группа", core.parties().getPartyOf(aliceId).orElseThrow().name());
+
+        // Execute Cyrillic channel create
+        manager.commandExecutor().executeCommand(alice, "channel create Торговля ТОРГ").join();
+        assertTrue(core.channels().getChannel("Торговля").isPresent());
+        assertEquals("ТОРГ", core.channels().getChannel("Торговля").orElseThrow().tag());
+
+        // Verify tab-completion suggestions for subcommands and optional args
+        List<String> partyActions = manager.suggestionFactory().suggestImmediately(alice, "party ").list()
+                .stream().map(Suggestion::suggestion).toList();
+        assertTrue(partyActions.contains("create"));
+        assertTrue(partyActions.contains("invite"));
+
+        List<String> partyInviteTargets = manager.suggestionFactory().suggestImmediately(alice, "party invite ").list()
+                .stream().map(Suggestion::suggestion).toList();
+        assertTrue(partyInviteTargets.contains("Bob"));
+
+        List<String> friendToggles = manager.suggestionFactory().suggestImmediately(alice, "friend toggle ").list()
+                .stream().map(Suggestion::suggestion).toList();
+        assertEquals(List.of("requests", "notify", "party"), friendToggles);
+
+        List<String> channelInviteTargets = manager.suggestionFactory().suggestImmediately(alice, "channel invite Торговля ").list()
+                .stream().map(Suggestion::suggestion).toList();
+        assertTrue(channelInviteTargets.contains("Торговля Bob"));
+    }
+
+    @Test
+    void remotePartyNoticeDeliversOnlyToLocalPlayersOnThisServer() {
+        UUID localId = UUID.randomUUID();
+        UUID remoteId = UUID.randomUUID();
+        FPlayer localPlayer = fakePlayer(localId, "LocalAlice", true);
+        FPlayer remotePlayer = fakePlayer(remoteId, "RemoteBob", true); // online on another server!
+
+        Map<UUID, FPlayer> map = Map.of(localId, localPlayer, remoteId, remotePlayer);
+        FPlayerService players = proxy(FPlayerService.class, (m, args) ->
+                "getFPlayer".equals(m.getName())
+                        ? (args[0] instanceof UUID u ? map.getOrDefault(u, FPlayer.UNKNOWN) : FPlayer.UNKNOWN)
+                        : null);
+
+        // Only localPlayer is physically connected to this backend server
+        PlatformPlayerAdapter localAdapter = proxy(PlatformPlayerAdapter.class, (m, args) ->
+                "isOnline".equals(m.getName()) && localId.equals(args[0]));
+
+        AtomicInteger deliveredCount = new AtomicInteger();
+        MessageDispatcher dispatcher = proxy(MessageDispatcher.class, (m, args) -> {
+            if ("dispatch".equals(m.getName())) deliveredCount.incrementAndGet();
+            return null;
+        });
+
+        AddonConfig<SocialMessageConfig> msgCfg = fakeAddonConfig(new SocialMessageConfig(true, null, null, null));
+        AddonConfig<SocialCommandConfig> cmdCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
+        @SuppressWarnings("unchecked")
+        AddonLocalization<SocialLocalization> loc = (AddonLocalization<SocialLocalization>) proxy(AddonLocalization.class, (m, args) -> null);
+
+        PulseMessageSender messageSender = new PulseMessageSender(msgCfg, cmdCfg, loc);
+        messageSender.attach(dispatcher, null, null);
+        SocialChatDispatcher chatDispatcher = new SocialChatDispatcher(core, messageSender);
+        chatDispatcher.attach(players, null, null, null, localAdapter);
+
+        // Both localId and remoteId are in recipients, but only localPlayer should receive a dispatch on this server
+        chatDispatcher.handleRemoteSync(new SyncMessage.PartyNotice(
+                "srv-other", UUID.randomUUID(), Set.of(localId, remoteId),
+                SyncMessage.PartyNoticeKind.JOINED, "Charlie"));
+        assertEquals(1, deliveredCount.get());
     }
 
     private static FPlayer fakePlayer(UUID uuid, String name, boolean online) {

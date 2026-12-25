@@ -7,6 +7,7 @@ import net.flectone.pulse.library.adventure.text.Component;
 import net.flectone.pulse.library.adventure.text.minimessage.tag.Tag;
 import net.flectone.pulse.library.adventure.text.minimessage.tag.resolver.TagResolver;
 import net.flectone.pulse.listener.PulseListener;
+import net.flectone.pulse.file.FileFacade;
 import net.flectone.pulse.model.entity.FEntity;
 import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.model.event.Event;
@@ -62,6 +63,7 @@ public final class PulseSocialListener implements PulseListener {
     private final SocialService pulseSocialService;
     private final PlayerSwitchService playerSwitchService;
     private final ProxyRegistry proxyRegistry;
+    private final FileFacade fileFacade;
     private final MessagePipeline pipeline;
     private final Supplier<SocialMessageConfig> messageConfigSupplier;
     private volatile boolean active = true;
@@ -70,13 +72,13 @@ public final class PulseSocialListener implements PulseListener {
                                FPlayerService fPlayerService, SocialService pulseSocialService,
                                MessagePipeline pipeline,
                                Supplier<SocialMessageConfig> messageConfigSupplier) {
-        this(core, chatDispatcher, fPlayerService, pulseSocialService, null, null, pipeline, messageConfigSupplier);
+        this(core, chatDispatcher, fPlayerService, pulseSocialService, null, null, null, pipeline, messageConfigSupplier);
     }
 
     public PulseSocialListener(SocialCore core, SocialChatDispatcher chatDispatcher,
                                FPlayerService fPlayerService, SocialService pulseSocialService,
                                PlayerSwitchService playerSwitchService, ProxyRegistry proxyRegistry,
-                               MessagePipeline pipeline,
+                               FileFacade fileFacade, MessagePipeline pipeline,
                                Supplier<SocialMessageConfig> messageConfigSupplier) {
         this.core = core;
         this.chatDispatcher = chatDispatcher;
@@ -84,6 +86,7 @@ public final class PulseSocialListener implements PulseListener {
         this.pulseSocialService = pulseSocialService;
         this.playerSwitchService = playerSwitchService;
         this.proxyRegistry = proxyRegistry;
+        this.fileFacade = fileFacade;
         this.pipeline = pipeline;
         this.messageConfigSupplier = messageConfigSupplier;
     }
@@ -99,10 +102,14 @@ public final class PulseSocialListener implements PulseListener {
         if (player == null || player.isUnknown() || player.isConsole()) return event;
 
         boolean networkProxy = isNetworkProxyActive();
+        boolean firstLocalPlayer = fPlayerService != null && fPlayerService.getPlatformFPlayers().size() <= 1;
         core.parties().onPlayerOnline(player.uuid());
         core.platform().scheduler().runAsync(() -> {
             core.friends().loadPlayer(player.uuid(), player.name());
             core.parties().syncPlayerPartyFromStorage(player.uuid());
+            if (firstLocalPlayer) {
+                core.channels().loadAllFromStorage();
+            }
             if (!networkProxy) {
                 chatDispatcher.notifyFriendsPresence(player, true, true);
             }
@@ -163,8 +170,12 @@ public final class PulseSocialListener implements PulseListener {
     }
 
     private boolean isNetworkProxyActive() {
-        return proxyRegistry != null
-                && proxyRegistry.hasEnabledProxy(p -> !p.getClass().getSimpleName().contains("Redis"));
+        if (proxyRegistry == null || !proxyRegistry.hasEnabledProxy()) return false;
+        if (fileFacade != null && fileFacade.config() != null && fileFacade.config().proxy() != null) {
+            var proxy = fileFacade.config().proxy();
+            return Boolean.TRUE.equals(proxy.velocity()) || Boolean.TRUE.equals(proxy.bungeecord());
+        }
+        return true;
     }
 
     @Pulse(priority = Event.Priority.LOW)

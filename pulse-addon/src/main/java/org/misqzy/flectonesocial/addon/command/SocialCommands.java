@@ -2,12 +2,17 @@ package org.misqzy.flectonesocial.addon.command;
 
 import net.flectone.pulse.checker.PermissionChecker;
 import net.flectone.pulse.config.AddonConfig;
+import net.flectone.pulse.config.Localization;
+import net.flectone.pulse.file.FileFacade;
 import net.flectone.pulse.library.cloud.cloud.Command;
 import net.flectone.pulse.library.cloud.cloud.CommandManager;
+import net.flectone.pulse.library.cloud.cloud.context.CommandContext;
+import net.flectone.pulse.library.cloud.cloud.context.CommandInput;
 import net.flectone.pulse.library.cloud.cloud.parser.ParserDescriptor;
 import net.flectone.pulse.library.cloud.cloud.suggestion.BlockingSuggestionProvider;
 import net.flectone.pulse.library.cloud.cloud.suggestion.Suggestion;
 import net.flectone.pulse.model.entity.FPlayer;
+import net.flectone.pulse.parser.player.PlayerParser;
 import net.flectone.pulse.parser.string.MessageParser;
 import net.flectone.pulse.parser.string.SingleMessageParser;
 import net.flectone.pulse.pipeline.MessagePipeline;
@@ -37,41 +42,60 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import static org.misqzy.flectonesocial.addon.command.SocialCommandSupport.lower;
 import static org.misqzy.flectonesocial.addon.command.SocialCommandSupport.matches;
 import static org.misqzy.flectonesocial.addon.command.SocialCommandSupport.prefixOf;
 
 /**
- * Registers all FlectoneSocial commands as structured Cloud literal subcommands through
- * FlectonePulse's {@link CommandRegistry}.
+ * Registers all FlectoneSocial commands through FlectonePulse's {@link CommandRegistry}.
  *
- * <p>All string arguments use FlectonePulse's {@link MessageParser} ({@code greedyString} with
- * explicit {@code .cloudSuggestions()} in {@code BrigadierCommandRegistry}), which:</p>
+ * <p>FlectonePulse's {@code CommandRegistryImpl} allows exactly ONE {@code registerCommand}
+ * registration per root command name (subsequent calls for the same root are ignored).
+ * Therefore each root command registers:
  * <ul>
- *     <li>Accepts full Unicode &amp; Cyrillic unquoted (unlike Brigadier {@code word()} which is ASCII-only)</li>
- *     <li>Shows every literal subcommand and optional parameter directly in Brigadier's command tree</li>
- *     <li>Enables server-side dynamic Cloud tab-completion on Paper/Purpur as well as all other platforms</li>
+ *     <li>{@code action} via {@link SingleMessageParser} (ASCII subcommand names with Cloud suggestions)</li>
+ *     <li>{@code args} via {@link MessageParser} ({@code greedyString} with explicit
+ *         {@code .cloudSuggestions()} in {@code BrigadierCommandRegistry}), allowing unquoted
+ *         Cyrillic/Unicode names, multi-word party names, and full multi-token tab-completion.</li>
  * </ul>
+ * </p>
  *
  * <p>All suggestion providers read strictly from in-memory caches (zero SQL I/O on tab-complete).</p>
  */
 public final class SocialCommands {
+
+    static final List<String> FRIEND_ACTIONS = List.of(
+            "add", "accept", "deny", "remove", "list", "requests", "toggle", "chat"
+    );
+    static final List<String> PARTY_ACTIONS = List.of(
+            "create", "invite", "accept", "open", "join", "leave", "kick",
+            "promote", "demote", "transfer", "disband", "list", "chat"
+    );
+    static final List<String> CHANNEL_ACTIONS = List.of(
+            "create", "join", "leave", "delete", "invite", "kick", "mute",
+            "promote", "demote", "transfer", "visibility", "password", "info", "list", "chat"
+    );
+    static final List<String> ADMIN_ACTIONS = List.of("reload", "status");
 
     private final SocialCommandSupport support;
     private final FriendCommandHandler friendHandler;
     private final PartyCommandHandler partyHandler;
     private final ChannelCommandHandler channelHandler;
     private final AdminCommandHandler adminHandler;
+    private final FileFacade fileFacade;
+    private final PlayerParser playerParser;
+    private final ParserDescriptor<FPlayer, String> singleArg;
     private final ParserDescriptor<FPlayer, String> greedyArg;
     private final List<String> registeredRoots = new ArrayList<>();
 
     public SocialCommands(SocialCore core, PulseMessageSender sender, SocialChatDispatcher chatDispatcher,
                           FPlayerService fPlayerService, SocialService pulseSocialService,
                           ProxyRegistry proxyRegistry, PermissionChecker permissionChecker,
-                          MessagePipeline pipeline,
+                          MessagePipeline pipeline, FileFacade fileFacade,
+                          PlayerParser playerParser,
                           SingleMessageParser singleMessageParser, MessageParser messageParser,
                           AddonConfig<SocialAddonConfig> addonConfig,
                           AddonConfig<SocialCommandConfig> commandConfig,
@@ -84,6 +108,9 @@ public final class SocialCommands {
         this.partyHandler = new PartyCommandHandler(this.support);
         this.channelHandler = new ChannelCommandHandler(this.support);
         this.adminHandler = new AdminCommandHandler(this.support, reloadAction);
+        this.fileFacade = fileFacade;
+        this.playerParser = playerParser;
+        this.singleArg = ParserDescriptor.of(singleMessageParser, String.class);
         this.greedyArg = ParserDescriptor.of(messageParser, String.class);
     }
 
@@ -105,333 +132,205 @@ public final class SocialCommands {
         registeredRoots.clear();
     }
 
-    // --- /friend ---
-
     private void registerFriendCommands(CommandRegistry registry, List<String> aliases) {
         String root = aliases.getFirst();
         String[] extra = aliases.subList(1, aliases.size()).toArray(String[]::new);
         String perm = support.permissionConfig.get().safeFriend().name();
+        String typePrompt = resolvePrompt(Localization.Command.Prompt::type, "type");
+        String valuePrompt = resolvePrompt(Localization.Command.Prompt::value, "value");
         registeredRoots.add(root);
 
         register(registry, m -> base(m, root, extra, perm)
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "list", null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("add")
-                .optional("player", greedyArg, singleTokenSuggestions(this::listOnlinePlayers))
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "add", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("accept")
-                .optional("player", greedyArg, singleTokenSuggestions(this::listIncomingRequestSenders))
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "accept", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("deny")
-                .optional("player", greedyArg, singleTokenSuggestions(this::listIncomingRequestSenders))
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "deny", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("remove")
-                .optional("player", greedyArg, singleTokenSuggestions(this::listFriendNames))
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "remove", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("list")
-                .optional("page", greedyArg, singleTokenSuggestions((actor, prefix) -> pageSuggestions(
-                        support.core.friends().getCachedFriendUuids(actor.uuid()).size(),
-                        support.commandConfig.get().safeFriend().safePerPage(), prefix)))
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "list", firstToken(ctx, "page"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("requests")
-                .optional("page", greedyArg, singleTokenSuggestions((actor, prefix) -> {
-                    int total = support.core.friends().getCachedIncomingRequests(actor.uuid()).size()
-                            + support.core.friends().getCachedOutgoingRequests(actor.uuid()).size();
-                    return pageSuggestions(total, support.commandConfig.get().safeFriend().safePerPage(), prefix);
-                }))
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "requests", firstToken(ctx, "page"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("toggle")
-                .optional("setting", greedyArg, singleTokenSuggestions((actor, prefix) ->
-                        List.of("requests", "notify", "party").stream().filter(o -> matches(o, prefix)).toList()))
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "toggle", firstToken(ctx, "setting"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("chat")
-                .optional("message", greedyArg)
-                .handler(ctx -> friendHandler.dispatch(ctx.sender(), root, "chat", ctx.getOrDefault("message", null), null)));
+                .optional(typePrompt, singleArg, actionSuggestions(FRIEND_ACTIONS, null))
+                .optional(valuePrompt, greedyArg, friendArgsSuggestions(typePrompt))
+                .handler(ctx -> {
+                    String action = ctx.getOrDefault(typePrompt, "list");
+                    String rawArgs = ctx.getOrDefault(valuePrompt, null);
+                    if ("chat".equalsIgnoreCase(action)) {
+                        friendHandler.dispatch(ctx.sender(), root, action, rawArgs, null);
+                    } else {
+                        ParsedArgs a = splitArgs(rawArgs);
+                        friendHandler.dispatch(ctx.sender(), root, action, a.arg1, a.rest1);
+                    }
+                }));
     }
-
-    // --- /party ---
 
     private void registerPartyCommands(CommandRegistry registry, List<String> aliases) {
         String root = aliases.getFirst();
         String[] extra = aliases.subList(1, aliases.size()).toArray(String[]::new);
         String perm = support.permissionConfig.get().safeParty().name();
+        String typePrompt = resolvePrompt(Localization.Command.Prompt::type, "type");
+        String valuePrompt = resolvePrompt(Localization.Command.Prompt::value, "value");
         registeredRoots.add(root);
 
         register(registry, m -> base(m, root, extra, perm)
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "list", null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("create")
-                .optional("name", greedyArg)
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "create", ctx.getOrDefault("name", null), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("invite")
-                .optional("player", greedyArg, singleTokenSuggestions(this::listOnlinePlayers))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "invite", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("accept")
-                .optional("sender", greedyArg, singleTokenSuggestions(this::listPartyInviters))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "accept", firstToken(ctx, "sender"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("open")
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "open", null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("join")
-                .optional("leader", greedyArg, singleTokenSuggestions(this::listOpenPartyLeaders))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "join", firstToken(ctx, "leader"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("leave")
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "leave", null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("kick")
-                .optional("player", greedyArg, singleTokenSuggestions((a, p) -> listPartyMembers(a, p, m2 -> true)))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "kick", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("promote")
-                .optional("player", greedyArg, singleTokenSuggestions((a, p) -> listPartyMembers(a, p, m2 -> m2.role() == PartyRole.MEMBER)))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "promote", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("demote")
-                .optional("player", greedyArg, singleTokenSuggestions((a, p) -> listPartyMembers(a, p, m2 -> m2.role() == PartyRole.MODERATOR)))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "demote", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("transfer")
-                .optional("player", greedyArg, singleTokenSuggestions((a, p) -> listPartyMembers(a, p, m2 -> true)))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "transfer", firstToken(ctx, "player"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("disband")
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "disband", null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("list")
-                .optional("page", greedyArg, singleTokenSuggestions((actor, prefix) -> support.core.parties().getPartyOf(actor.uuid())
-                        .map(p -> pageSuggestions(p.size(), support.commandConfig.get().safeParty().safePerPage(), prefix))
-                        .orElse(List.of())))
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "list", firstToken(ctx, "page"), null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("chat")
-                .optional("message", greedyArg)
-                .handler(ctx -> partyHandler.dispatch(ctx.sender(), root, "chat", ctx.getOrDefault("message", null), null)));
+                .optional(typePrompt, singleArg, actionSuggestions(PARTY_ACTIONS, null))
+                .optional(valuePrompt, greedyArg, partyArgsSuggestions(typePrompt))
+                .handler(ctx -> {
+                    String action = ctx.getOrDefault(typePrompt, "list");
+                    String rawArgs = ctx.getOrDefault(valuePrompt, null);
+                    if ("create".equalsIgnoreCase(action) || "chat".equalsIgnoreCase(action)) {
+                        partyHandler.dispatch(ctx.sender(), root, action, rawArgs, null);
+                    } else {
+                        ParsedArgs a = splitArgs(rawArgs);
+                        partyHandler.dispatch(ctx.sender(), root, action, a.arg1, a.rest1);
+                    }
+                }));
     }
-
-    // --- /channel ---
 
     private void registerChannelCommands(CommandRegistry registry, List<String> aliases) {
         String root = aliases.getFirst();
         String[] extra = aliases.subList(1, aliases.size()).toArray(String[]::new);
         String perm = support.permissionConfig.get().safeChannel().name();
+        String typePrompt = resolvePrompt(Localization.Command.Prompt::type, "type");
+        String valuePrompt = resolvePrompt(Localization.Command.Prompt::value, "value");
         registeredRoots.add(root);
 
         register(registry, m -> base(m, root, extra, perm)
-                .handler(ctx -> channelHandler.dispatch(ctx.sender(), root, "list", null, null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("create")
-                .optional("name [tag] [password]", greedyArg)
+                .optional(typePrompt, singleArg, actionSuggestions(CHANNEL_ACTIONS, (actor, action) ->
+                        !"create".equals(action)
+                                || support.permissionChecker.check(actor, support.permissionConfig.get().safeChannelCreate())))
+                .optional(valuePrompt, greedyArg, channelArgsSuggestions(typePrompt))
                 .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("name [tag] [password]", null));
-                    channelHandler.dispatch(ctx.sender(), root, "create", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("join")
-                .optional("channel [password]", greedyArg, firstTokenSuggestions(this::listJoinableChannels))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel [password]", null));
-                    channelHandler.dispatch(ctx.sender(), root, "join", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("leave")
-                .optional("channel", greedyArg, singleTokenSuggestions(this::listJoinedChannels))
-                .handler(ctx -> channelHandler.dispatch(ctx.sender(), root, "leave", firstToken(ctx, "channel"), null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("delete")
-                .optional("channel", greedyArg, singleTokenSuggestions(this::listModeratedChannels))
-                .handler(ctx -> channelHandler.dispatch(ctx.sender(), root, "delete", firstToken(ctx, "channel"), null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("invite")
-                .optional("channel player", greedyArg, twoTokenSuggestions(
-                        this::listModeratedChannels,
-                        (actor, ch, prefix) -> listOnlinePlayers(actor, prefix)))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel player", null));
-                    channelHandler.dispatch(ctx.sender(), root, "invite", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("kick")
-                .optional("channel player", greedyArg, twoTokenSuggestions(
-                        this::listModeratedChannels,
-                        (actor, ch, prefix) -> listChannelMembers(actor, ch, prefix, m2 -> true)))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel player", null));
-                    channelHandler.dispatch(ctx.sender(), root, "kick", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("mute")
-                .optional("channel player", greedyArg, twoTokenSuggestions(
-                        this::listModeratedChannels,
-                        (actor, ch, prefix) -> listChannelMembers(actor, ch, prefix, m2 -> true)))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel player", null));
-                    channelHandler.dispatch(ctx.sender(), root, "mute", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("promote")
-                .optional("channel player", greedyArg, twoTokenSuggestions(
-                        this::listModeratedChannels,
-                        (actor, ch, prefix) -> listChannelMembers(actor, ch, prefix, m2 -> m2.role() == ChannelRole.MEMBER)))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel player", null));
-                    channelHandler.dispatch(ctx.sender(), root, "promote", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("demote")
-                .optional("channel player", greedyArg, twoTokenSuggestions(
-                        this::listModeratedChannels,
-                        (actor, ch, prefix) -> listChannelMembers(actor, ch, prefix, m2 -> m2.role() == ChannelRole.MODERATOR)))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel player", null));
-                    channelHandler.dispatch(ctx.sender(), root, "demote", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("transfer")
-                .optional("channel player", greedyArg, twoTokenSuggestions(
-                        this::listModeratedChannels,
-                        (actor, ch, prefix) -> listChannelMembers(actor, ch, prefix, m2 -> true)))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel player", null));
-                    channelHandler.dispatch(ctx.sender(), root, "transfer", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("visibility")
-                .optional("channel", greedyArg, singleTokenSuggestions(this::listModeratedChannels))
-                .handler(ctx -> channelHandler.dispatch(ctx.sender(), root, "visibility", firstToken(ctx, "channel"), null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("password")
-                .optional("channel [password]", greedyArg, firstTokenSuggestions(this::listModeratedChannels))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel [password]", null));
-                    channelHandler.dispatch(ctx.sender(), root, "password", a.arg1, a.arg2, a.rest);
-                }));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("info")
-                .optional("channel", greedyArg, singleTokenSuggestions(this::listInfoChannels))
-                .handler(ctx -> channelHandler.dispatch(ctx.sender(), root, "info", firstToken(ctx, "channel"), null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("list")
-                .optional("page", greedyArg, singleTokenSuggestions((actor, prefix) -> pageSuggestions(
-                        support.core.channels().getPublicChannels().size(),
-                        support.commandConfig.get().safeChannel().safePerPage(), prefix)))
-                .handler(ctx -> channelHandler.dispatch(ctx.sender(), root, "list", firstToken(ctx, "page"), null, null)));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("chat")
-                .optional("channel [message]", greedyArg, firstTokenSuggestions(this::listJoinedChannels))
-                .handler(ctx -> {
-                    ParsedArgs a = splitArgs(ctx.getOrDefault("channel [message]", null));
-                    channelHandler.dispatch(ctx.sender(), root, "chat", a.arg1, a.arg2, a.rest);
+                    String action = ctx.getOrDefault(typePrompt, "list");
+                    ParsedArgs a = splitArgs(ctx.getOrDefault(valuePrompt, null));
+                    channelHandler.dispatch(ctx.sender(), root, action, a.arg1, a.arg2, a.rest2);
                 }));
     }
-
-    // --- /flectonesocial ---
 
     private void registerAdminCommands(CommandRegistry registry, List<String> aliases) {
         String root = aliases.getFirst();
         String[] extra = aliases.subList(1, aliases.size()).toArray(String[]::new);
         String perm = support.permissionConfig.get().safeAdmin().name();
+        String typePrompt = resolvePrompt(Localization.Command.Prompt::type, "type");
         registeredRoots.add(root);
 
         register(registry, m -> base(m, root, extra, perm)
-                .handler(ctx -> adminHandler.dispatch(ctx.sender(), root, "status")));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("reload")
-                .handler(ctx -> adminHandler.dispatch(ctx.sender(), root, "reload")));
-
-        register(registry, m -> base(m, root, extra, perm)
-                .literal("status")
-                .handler(ctx -> adminHandler.dispatch(ctx.sender(), root, "status")));
+                .optional(typePrompt, singleArg, actionSuggestions(ADMIN_ACTIONS, null))
+                .handler(ctx -> adminHandler.dispatch(ctx.sender(), root, ctx.getOrDefault(typePrompt, "status"))));
     }
 
-    // --- Greedy Token-Aware Cache-Only Cloud Suggestion Providers ---
+    private String resolvePrompt(Function<Localization.Command.Prompt, String> selector, String fallback) {
+        if (fileFacade != null && fileFacade.localization() != null
+                && fileFacade.localization().command() != null
+                && fileFacade.localization().command().prompt() != null) {
+            String value = selector.apply(fileFacade.localization().command().prompt());
+            if (value != null && !value.isBlank()) {
+                return value.trim();
+            }
+        }
+        return fallback;
+    }
 
-    private BlockingSuggestionProvider<FPlayer> singleTokenSuggestions(
-            BiFunction<FPlayer, String, List<String>> provider) {
+    // --- Context-Aware Cache-Only Cloud Suggestion Providers ---
+
+    @FunctionalInterface
+    private interface ActionVisibility {
+        boolean isAllowed(FPlayer actor, String action);
+    }
+
+    private BlockingSuggestionProvider<FPlayer> actionSuggestions(List<String> actions, ActionVisibility filter) {
+        return (ctx, input) -> {
+            FPlayer actor = ctx.sender();
+            String prefix = prefixOf(input.lastRemainingToken());
+            return actions.stream()
+                    .filter(a -> filter == null || filter.isAllowed(actor, a))
+                    .filter(a -> matches(a, prefix))
+                    .map(Suggestion::suggestion)
+                    .toList();
+        };
+    }
+
+    private BlockingSuggestionProvider<FPlayer> friendArgsSuggestions(String typePrompt) {
         return (ctx, input) -> {
             FPlayer actor = ctx.sender();
             if (actor.isConsole()) return List.of();
             String remaining = input.remainingInput();
             if (remaining.indexOf(' ') >= 0) return List.of();
-            return toSuggestions(provider.apply(actor, prefixOf(remaining)));
+            String action = lower(ctx.getOrDefault(typePrompt, ""));
+            String prefix = prefixOf(remaining);
+            List<String> values = switch (action) {
+                case "add" -> listOnlinePlayers(ctx, input, actor, prefix);
+                case "accept", "deny" -> listIncomingRequestSenders(actor, prefix);
+                case "remove" -> listFriendNames(actor, prefix);
+                case "toggle" -> List.of("requests", "notify", "party").stream()
+                        .filter(o -> matches(o, prefix)).toList();
+                case "list" -> pageSuggestions(support.core.friends().getCachedFriendUuids(actor.uuid()).size(),
+                        support.commandConfig.get().safeFriend().safePerPage(), prefix);
+                case "requests" -> {
+                    int total = support.core.friends().getCachedIncomingRequests(actor.uuid()).size()
+                            + support.core.friends().getCachedOutgoingRequests(actor.uuid()).size();
+                    yield pageSuggestions(total, support.commandConfig.get().safeFriend().safePerPage(), prefix);
+                }
+                default -> List.of();
+            };
+            return toSuggestions(values);
         };
     }
 
-    private BlockingSuggestionProvider<FPlayer> firstTokenSuggestions(
-            BiFunction<FPlayer, String, List<String>> provider) {
-        return singleTokenSuggestions(provider);
-    }
-
-    @FunctionalInterface
-    private interface SecondTokenProvider {
-        List<String> suggest(FPlayer actor, String firstToken, String prefix);
-    }
-
-    private BlockingSuggestionProvider<FPlayer> twoTokenSuggestions(
-            BiFunction<FPlayer, String, List<String>> firstProvider,
-            SecondTokenProvider secondProvider) {
+    private BlockingSuggestionProvider<FPlayer> partyArgsSuggestions(String typePrompt) {
         return (ctx, input) -> {
             FPlayer actor = ctx.sender();
             if (actor.isConsole()) return List.of();
             String remaining = input.remainingInput();
+            if (remaining.indexOf(' ') >= 0) return List.of();
+            String action = lower(ctx.getOrDefault(typePrompt, ""));
+            String prefix = prefixOf(remaining);
+            List<String> values = switch (action) {
+                case "invite" -> listOnlinePlayers(ctx, input, actor, prefix);
+                case "accept" -> listPartyInviters(actor, prefix);
+                case "join" -> listOpenPartyLeaders(actor, prefix);
+                case "kick", "transfer" -> listPartyMembers(actor, prefix, m -> true);
+                case "promote" -> listPartyMembers(actor, prefix, m -> m.role() == PartyRole.MEMBER);
+                case "demote" -> listPartyMembers(actor, prefix, m -> m.role() == PartyRole.MODERATOR);
+                case "list" -> support.core.parties().getPartyOf(actor.uuid())
+                        .map(p -> pageSuggestions(p.size(), support.commandConfig.get().safeParty().safePerPage(), prefix))
+                        .orElse(List.of());
+                default -> List.of();
+            };
+            return toSuggestions(values);
+        };
+    }
+
+    private BlockingSuggestionProvider<FPlayer> channelArgsSuggestions(String typePrompt) {
+        return (ctx, input) -> {
+            FPlayer actor = ctx.sender();
+            if (actor.isConsole()) return List.of();
+            String action = lower(ctx.getOrDefault(typePrompt, ""));
+            String remaining = input.remainingInput();
             int firstSpace = remaining.indexOf(' ');
+
+            // Token 1 (channel name or page number)
             if (firstSpace < 0) {
-                return toSuggestions(firstProvider.apply(actor, prefixOf(remaining)));
+                String prefix = prefixOf(remaining);
+                List<String> values = switch (action) {
+                    case "join" -> listJoinableChannels(actor, prefix);
+                    case "leave", "chat" -> listJoinedChannels(actor, prefix);
+                    case "info" -> listInfoChannels(actor, prefix);
+                    case "delete", "invite", "kick", "mute", "promote", "demote", "transfer", "visibility", "password" ->
+                            listModeratedChannels(actor, prefix);
+                    case "list" -> pageSuggestions(support.core.channels().getPublicChannels().size(),
+                            support.commandConfig.get().safeChannel().safePerPage(), prefix);
+                    default -> List.of();
+                };
+                return toSuggestions(values);
             }
-            String firstToken = remaining.substring(0, firstSpace);
+
+            // Token 2 (target player for 2-arg channel commands, prefix-preserving for Brigadier greedyString)
+            String channelName = remaining.substring(0, firstSpace);
             String afterFirst = remaining.substring(firstSpace + 1);
-            // Only suggest the second token (do not interfere if a third token is being typed)
             if (afterFirst.indexOf(' ') >= 0) return List.of();
             String prefix = prefixOf(afterFirst);
-            String head = firstToken + " ";
-            return secondProvider.suggest(actor, firstToken, prefix).stream()
+            String head = channelName + " ";
+
+            List<String> secondValues = switch (action) {
+                case "invite" -> listOnlinePlayers(ctx, input, actor, prefix);
+                case "kick", "mute", "transfer" -> listChannelMembers(actor, channelName, prefix, m -> true);
+                case "promote" -> listChannelMembers(actor, channelName, prefix, m -> m.role() == ChannelRole.MEMBER);
+                case "demote" -> listChannelMembers(actor, channelName, prefix, m -> m.role() == ChannelRole.MODERATOR);
+                default -> List.of();
+            };
+            return secondValues.stream()
                     .map(candidate -> Suggestion.suggestion(head + candidate))
                     .toList();
         };
@@ -439,8 +338,16 @@ public final class SocialCommands {
 
     // --- Cache-Only Suggestion Sources ---
 
-    private List<String> listOnlinePlayers(FPlayer actor, String prefix) {
+    private List<String> listOnlinePlayers(CommandContext<FPlayer> ctx, CommandInput input,
+                                           FPlayer actor, String prefix) {
         List<String> out = new ArrayList<>();
+        if (playerParser != null) {
+            for (String name : playerParser.stringSuggestions(ctx, input)) {
+                if (name == null || name.isBlank() || name.equalsIgnoreCase(actor.name())) continue;
+                if (matches(name, prefix)) out.add(name);
+            }
+            return out;
+        }
         for (FPlayer fp : support.fPlayerService.getOnlineFPlayers()) {
             if (fp.isUnknown() || fp.isConsole() || fp.uuid().equals(actor.uuid())) continue;
             if (!support.canSee(actor, fp)) continue;
@@ -556,25 +463,21 @@ public final class SocialCommands {
 
     // --- Helpers ---
 
-    private record ParsedArgs(String arg1, String arg2, String rest) {}
+    private record ParsedArgs(String arg1, String arg2, String rest1, String rest2) {}
 
     private static ParsedArgs splitArgs(String raw) {
-        if (raw == null || raw.isBlank()) return new ParsedArgs(null, null, null);
+        if (raw == null || raw.isBlank()) return new ParsedArgs(null, null, null, null);
         String trimmed = raw.trim();
         int sp1 = trimmed.indexOf(' ');
-        if (sp1 < 0) return new ParsedArgs(trimmed, null, null);
+        if (sp1 < 0) return new ParsedArgs(trimmed, null, null, null);
         String arg1 = trimmed.substring(0, sp1);
         String tail1 = trimmed.substring(sp1 + 1).trim();
-        if (tail1.isEmpty()) return new ParsedArgs(arg1, null, null);
+        if (tail1.isEmpty()) return new ParsedArgs(arg1, null, null, null);
         int sp2 = tail1.indexOf(' ');
-        if (sp2 < 0) return new ParsedArgs(arg1, tail1, null);
+        if (sp2 < 0) return new ParsedArgs(arg1, tail1, tail1, null);
         String arg2 = tail1.substring(0, sp2);
-        String rest = tail1.substring(sp2 + 1).trim();
-        return new ParsedArgs(arg1, arg2, rest.isEmpty() ? null : rest);
-    }
-
-    private static String firstToken(net.flectone.pulse.library.cloud.cloud.context.CommandContext<FPlayer> ctx, String key) {
-        return SocialCommandSupport.firstToken(ctx.getOrDefault(key, null));
+        String tail2 = tail1.substring(sp2 + 1).trim();
+        return new ParsedArgs(arg1, arg2, tail1, tail2.isEmpty() ? null : tail2);
     }
 
     private static List<String> pageSuggestions(int total, int perPage, String prefix) {

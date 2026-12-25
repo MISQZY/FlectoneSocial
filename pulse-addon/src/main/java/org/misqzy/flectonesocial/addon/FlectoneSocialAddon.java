@@ -18,9 +18,11 @@ import net.flectone.pulse.model.event.Event;
 import net.flectone.pulse.model.event.lifecycle.ReloadEvent;
 import net.flectone.pulse.module.command.spy.SpyModule;
 import net.flectone.pulse.module.message.chat.ChatModule;
+import net.flectone.pulse.parser.player.PlayerParser;
 import net.flectone.pulse.parser.string.MessageParser;
 import net.flectone.pulse.parser.string.SingleMessageParser;
 import net.flectone.pulse.pipeline.MessagePipeline;
+import net.flectone.pulse.platform.adapter.PlatformPlayerAdapter;
 import net.flectone.pulse.platform.adapter.PlatformServerAdapter;
 import net.flectone.pulse.platform.registry.AddonConfigRegistry;
 import net.flectone.pulse.platform.registry.CommandRegistry;
@@ -281,7 +283,8 @@ public final class FlectoneSocialAddon implements AddonInitializer {
             core.reload(storageConfig, featureConfig);
         }
 
-        chatDispatcher.attach(fPlayerService, pulseSocialService, muteSender, spyModule);
+        PlatformPlayerAdapter platformPlayerAdapter = tryGet(flectonePulse, PlatformPlayerAdapter.class);
+        chatDispatcher.attach(fPlayerService, pulseSocialService, muteSender, spyModule, platformPlayerAdapter);
 
         ListenerRegistry listeners = flectonePulse.get(ListenerRegistry.class);
         if (reloadTrackerRegistered.compareAndSet(false, true)) {
@@ -291,7 +294,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         if (socialListener != null) socialListener.deactivate();
         socialListener = new PulseSocialListener(
                 core, chatDispatcher, fPlayerService, pulseSocialService,
-                playerSwitchService, proxyRegistry, pipeline, () -> messageConfig.get());
+                playerSwitchService, proxyRegistry, fileFacade, pipeline, () -> messageConfig.get());
         listeners.register(socialListener);
 
         CommandRegistry commandRegistry = flectonePulse.get(CommandRegistry.class);
@@ -301,7 +304,8 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         }
         commands = new SocialCommands(
                 core, messageSender, chatDispatcher, fPlayerService, pulseSocialService, proxyRegistry,
-                permissionChecker, pipeline,
+                permissionChecker, pipeline, fileFacade,
+                tryGet(flectonePulse, PlayerParser.class),
                 flectonePulse.get(SingleMessageParser.class),
                 flectonePulse.get(MessageParser.class),
                 addonConfig, commandConfig, permissionConfig,
@@ -313,6 +317,8 @@ public final class FlectoneSocialAddon implements AddonInitializer {
                     }
                     StorageConfig reloadedStorage = StorageConfigLoader.loadOrInstall(resolvedDataDir, logger);
                     core.reload(reloadedStorage, buildFeatureConfig(fileFacade));
+                    core.channels().loadAllFromStorage();
+                    core.parties().loadAllFromStorage();
                     for (FPlayer online : fPlayerService.getPlatformFPlayers()) {
                         if (!online.isUnknown() && !online.isConsole()) {
                             core.friends().loadPlayer(online.uuid(), online.name());
