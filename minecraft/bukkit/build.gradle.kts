@@ -8,16 +8,6 @@ repositories {
     maven("https://maven.maxhenkel.de/repository/public")
 }
 
-configurations.named("runtimeClasspath") {
-    exclude(group = "org.checkerframework", module = "checker-qual")
-    exclude(group = "com.google.errorprone", module = "error_prone_annotations")
-    exclude(group = "com.google.code.findbugs", module = "jsr305")
-    exclude(group = "com.google.j2objc", module = "j2objc-annotations")
-    exclude(group = "com.google.auto.service", module = "auto-service-annotations")
-    exclude(group = "org.jetbrains", module = "annotations")
-    exclude(group = "org.jspecify", module = "jspecify")
-}
-
 dependencies {
     implementation(project(":pulse-addon"))
 

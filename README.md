@@ -113,12 +113,12 @@ All commands use FlectonePulse's native `SingleMessageParser` / `MessageParser` 
 ### 🤝 Friends (`/friend`, `/friends`, `/f`)
 | Command / Trigger | Description |
 |---|---|
-| `/friend add <player>` | Send a friend request (mutual requests auto-accept) |
-| `/friend accept <player>` / `deny <player>` | Accept or deny an incoming friend request |
+| `/friend add <player>` | Send a friend request (mutual requests auto-accept; respects `/ignore`) |
+| `/friend accept <player>` / `deny <player>` / `cancel <player>` | Accept or deny an incoming request, or cancel an outgoing request |
 | `/friend remove <player>` | Remove a friend |
 | `/friend [list] [page]` | Paginated FlectonePulse-style list with native `<target>` display names, `[+Party]`, and `✕` |
-| `/friend requests [page]` | Paginated incoming (`[Accept]` / `[Deny]`) and outgoing requests |
-| `/friend toggle <requests\|notify\|party>` | Toggle incoming friend requests, join/quit notifications, or party invites |
+| `/friend requests [page]` | Paginated incoming (`[Accept]` / `[Deny]`) and outgoing (`[Cancel]`) requests |
+| `/friend toggle <requests\|notify\|party\|voice>` | Toggle incoming friend requests, join/quit notifications, party invites, or personal party voice auto-join |
 | `/friend chat [message]` / `@f <msg>` / `/chatsetting` | Send a message to online friends or toggle native `friends` chat |
 
 ### 🎉 Parties (`/party`, `/p`)
@@ -184,7 +184,7 @@ The highest granted numeric node wins over the default in `config.yml`.
 
 ### Built-in MiniMessage Tags (all platforms)
 Usable anywhere in FlectonePulse (chat format, TAB, sidebar, bubbles, nameplates):
-* Standard tags: `<party_name>` · `<party_size>` · `<channel_name>` · `<channel_tag>` · `<friends_online>`
+* Standard tags: `<party_name>` · `<party_size>` · `<channel_name>` · `<channel_tag>` · `<friends_online>` · `<voice_in>`
 * Optional relational tags (configured in `message.yml → addons.flectonesocial.placeholders`, expanded before `<fcolor:N>`):
   * `<same_party>` — inserts configured `in_party` text/tag (e.g. `"<fcolor:2>"` or `"<fcolor:2>[Party] "`) when sender and viewer are in the same party
   * `<same_friend>` — inserts configured `is_friend` text/tag when sender and viewer are friends
@@ -207,7 +207,7 @@ placeholders:
 * Player placeholders:
   * `%flectonesocial_friends_count%` / `%flectonesocial_friends_online%`
   * `%flectonesocial_party_in%` / `%flectonesocial_party_name%` / `%flectonesocial_party_size%` / `%flectonesocial_party_leader%`
-  * `%flectonesocial_channel%` / `%flectonesocial_channel_tag%` / `%flectonesocial_chat_mode%`
+  * `%flectonesocial_channel%` / `%flectonesocial_channel_tag%` / `%flectonesocial_chat_mode%` / `%flectonesocial_voice_in%`
 * Relational placeholders:
   * `%rel_flectonesocial_same_party%` / `%rel_flectonesocial_same_party_bool%`
   * `%rel_flectonesocial_same_friend%` / `%rel_flectonesocial_same_friend_bool%`
@@ -217,7 +217,7 @@ placeholders:
 * Events: `FriendAddEvent`, `FriendRemoveEvent`, `PartyCreateEvent`, `PartyDisbandEvent`, `PartyMemberJoinEvent`, `PartyMemberLeaveEvent`, `ChannelCreateEvent`, `ChannelDeleteEvent`, `ChannelMessageEvent`
 
 ### Simple Voice Chat Integration (Bukkit build, optional `softdepend`)
-When Simple Voice Chat (`voicechat`) is installed, members can connect to managed voice groups for their party (`/party voice`) or custom channel (`/channel voice <channel>`). Groups are membership-protected (`JoinGroupEvent`), automatically renamed/cleaned up on rename/kick/mute/leave/disband/delete, and automatically reconnected on backend server switches when `auto_join_party: true`:
+When Simple Voice Chat (`voicechat`) is installed, members can connect to managed voice groups for their party (`/party voice`) or custom channel (`/channel voice <channel>`). Groups are membership-protected (`JoinGroupEvent`), show a live `♪` indicator in `/party list` and `/channel info`, expose `<voice_in>` / `%flectonesocial_voice_in%`, support per-player `/friend toggle voice`, automatically clean up on leave/disconnect/rename/kick/mute/disband/delete, and preserve active party or channel voice connections across proxy server switches (even when `auto_join_party: false`):
 
 ```yaml
 # FlectonePulse/config.yml → addons.flectonesocial.voice

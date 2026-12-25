@@ -113,12 +113,12 @@ FlectoneSocial интегрируется в штатную структуру �
 ### 🤝 Друзья (`/friend`, `/friends`, `/f`)
 | Команда / триггер | Описание |
 |---|---|
-| `/friend add <игрок>` | Отправить заявку в друзья (встречные заявки принимаются автоматически) |
-| `/friend accept <игрок>` / `deny <игрок>` | Принять или отклонить входящую заявку |
+| `/friend add <игрок>` | Отправить заявку в друзья (встречные заявки принимаются автоматически; уважает `/ignore`) |
+| `/friend accept <игрок>` / `deny <игрок>` / `cancel <игрок>` | Принять, отклонить входящую или отменить исходящую заявку |
 | `/friend remove <игрок>` | Удалить игрока из друзей |
 | `/friend [list] [страница]` | Список с пагинацией в стиле FlectonePulse, нативным `<target>` (голова + клик для сообщения), `[+Группа]` и `✕` |
-| `/friend requests [страница]` | Входящие (с кнопками `[Принять]` / `[Отклонить]`) и исходящие заявки |
-| `/friend toggle <requests\|notify\|party>` | Переключить приём заявок, уведомления о входе/выходе или приглашения в группу |
+| `/friend requests [страница]` | Входящие (`[Принять]` / `[Отклонить]`) и исходящие (`[Отменить]`) заявки |
+| `/friend toggle <requests\|notify\|party\|voice>` | Переключить приём заявок, уведомления о входе/выходе, приглашения в группу или авто-вход в войс пати |
 | `/friend chat [текст]` / `@f <текст>` / `/chatsetting` | Написать друзьям или переключить штатный чат `friends` |
 
 ### 🎉 Группы (`/party`, `/p`)
@@ -184,7 +184,7 @@ FlectoneSocial интегрируется в штатную структуру �
 
 ### Встроенные теги MiniMessage (на всех платформах)
 Работают в любом модуле FlectonePulse (чат, TAB, sidebar, баблы, nameplates):
-* Обычные теги: `<party_name>` · `<party_size>` · `<channel_name>` · `<channel_tag>` · `<friends_online>`
+* Обычные теги: `<party_name>` · `<party_size>` · `<channel_name>` · `<channel_tag>` · `<friends_online>` · `<voice_in>`
 * Опциональные реляционные теги (настраиваются в `message.yml → addons.flectonesocial.placeholders`, разворачиваются до `<fcolor:N>`):
   * `<same_party>` — подставляет настроенный `in_party` (например `"<fcolor:2>"` или `"<fcolor:2>[Группа] "`), если отправитель и получатель в одной группе
   * `<same_friend>` — подставляет настроенный `is_friend`, если игроки являются друзьями
@@ -207,7 +207,7 @@ placeholders:
 * Обычные плейсхолдеры:
   * `%flectonesocial_friends_count%` / `%flectonesocial_friends_online%`
   * `%flectonesocial_party_in%` / `%flectonesocial_party_name%` / `%flectonesocial_party_size%` / `%flectonesocial_party_leader%`
-  * `%flectonesocial_channel%` / `%flectonesocial_channel_tag%` / `%flectonesocial_chat_mode%`
+  * `%flectonesocial_channel%` / `%flectonesocial_channel_tag%` / `%flectonesocial_chat_mode%` / `%flectonesocial_voice_in%`
 * Реляционные плейсхолдеры:
   * `%rel_flectonesocial_same_party%` / `%rel_flectonesocial_same_party_bool%`
   * `%rel_flectonesocial_same_friend%` / `%rel_flectonesocial_same_friend_bool%`
@@ -217,7 +217,7 @@ placeholders:
 * События: `FriendAddEvent`, `FriendRemoveEvent`, `PartyCreateEvent`, `PartyDisbandEvent`, `PartyMemberJoinEvent`, `PartyMemberLeaveEvent`, `ChannelCreateEvent`, `ChannelDeleteEvent`, `ChannelMessageEvent`
 
 ### Интеграция с Simple Voice Chat (Bukkit-сборка, опциональный `softdepend`)
-Если на сервере установлен Simple Voice Chat (`voicechat`), участники могут подключаться к управляемым войс-группам своей пати (`/party voice`) или канала (`/channel voice <канал>`). Группы защищены от посторонних (`JoinGroupEvent`), автоматически переименовываются и очищаются при `rename`/`kick`/`mute`/`leave`/`disband`/`delete`, а при `auto_join_party: true` участники автоматически подключаются к войсу пати при создании/вступлении и при переходе между серверами:
+Если на сервере установлен Simple Voice Chat (`voicechat`), участники могут подключаться к управляемым войс-группам своей пати (`/party voice`) или канала (`/channel voice <канал>`). Группы защищены от посторонних (`JoinGroupEvent`), отображают индикатор `♪` в `/party list` и `/channel info`, поддерживают `<voice_in>` / `%flectonesocial_voice_in%` и персональный `/friend toggle voice`, автоматически очищаются при `leave`/`disconnect`/`rename`/`kick`/`mute`/`disband`/`delete` и сохраняют подключение к войсу пати/канала при переходах между серверами прокси (даже при `auto_join_party: false`):
 
 ```yaml
 # FlectonePulse/config.yml → addons.flectonesocial.voice
