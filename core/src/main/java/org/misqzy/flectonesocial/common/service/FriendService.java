@@ -14,7 +14,9 @@ import org.misqzy.flectonesocial.common.storage.Storage;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -29,6 +31,7 @@ import java.util.function.Supplier;
 public final class FriendService {
 
     private static final int MAX_NAME_CACHE_SIZE = 4_096;
+    private static final int LOCK_STRIPES = 64;
 
     public enum ActionStatus {
         SUCCESS,
@@ -62,10 +65,53 @@ public final class FriendService {
     private final Map<UUID, SocialSettings> settingsCache = new ConcurrentHashMap<>();
     private final Map<UUID, Map<UUID, FriendRequest>> incomingRequestsCache = new ConcurrentHashMap<>();
     private final Map<UUID, Map<UUID, FriendRequest>> outgoingRequestsCache = new ConcurrentHashMap<>();
-    private final Map<UUID, String> nameCache = new ConcurrentHashMap<>();
+    private final Map<String, UUID> uuidByLowerName = new ConcurrentHashMap<>();
+    private final Object nameCacheLock = new Object();
+    private final Map<UUID, String> nameCache = new LinkedHashMap<>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<UUID, String> eldest) {
+            if (size() > MAX_NAME_CACHE_SIZE) {
+                String oldName = eldest.getValue();
+                if (oldName != null) {
+                    uuidByLowerName.remove(oldName.toLowerCase(Locale.ROOT), eldest.getKey());
+                }
+                return true;
+            }
+            return false;
+        }
+    };
     private final Map<UUID, Long> loadGeneration = new ConcurrentHashMap<>();
     private final AtomicLong generationCounter = new AtomicLong();
-    private final Object friendLock = new Object();
+    private final Object[] friendLocks = createLockStripes();
+
+    private static Object[] createLockStripes() {
+        Object[] locks = new Object[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private Object lockForPlayer(UUID playerUuid) {
+        return friendLocks[Math.floorMod(playerUuid.hashCode(), LOCK_STRIPES)];
+    }
+
+    private <T> T withPairLock(UUID first, UUID second, Supplier<T> action) {
+        int s1 = Math.floorMod(first.hashCode(), LOCK_STRIPES);
+        int s2 = Math.floorMod(second.hashCode(), LOCK_STRIPES);
+        if (s1 == s2) {
+            synchronized (friendLocks[s1]) {
+                return action.get();
+            }
+        }
+        Object outer = friendLocks[Math.min(s1, s2)];
+        Object inner = friendLocks[Math.max(s1, s2)];
+        synchronized (outer) {
+            synchronized (inner) {
+                return action.get();
+            }
+        }
+    }
 
     public FriendService(Platform platform, NetworkMessenger messenger,
                          Supplier<Storage> storageSupplier, Supplier<SocialFeatureConfig> configSupplier) {
@@ -88,27 +134,48 @@ public final class FriendService {
      * Must be invoked asynchronously (off main thread).
      */
     public SocialSettings loadPlayer(UUID playerUuid, String playerName) {
-        long gen = generationCounter.incrementAndGet();
-        loadGeneration.put(playerUuid, gen);
+        long gen;
+        synchronized (lockForPlayer(playerUuid)) {
+            gen = generationCounter.incrementAndGet();
+            loadGeneration.put(playerUuid, gen);
+        }
 
         Storage storage = storageSupplier.get();
         long now = System.currentTimeMillis();
 
-        SocialSettings settings = storage.loadSettings(playerUuid)
-                .map(s -> (playerName != null && !playerName.isBlank() && !playerName.equals(s.lastKnownName()))
-                        ? s.withLastKnownName(playerName)
-                        : s)
-                .orElseGet(() -> SocialSettings.defaults(playerUuid, playerName));
-        storage.saveSettings(settings);
+        Optional<SocialSettings> existingSettings = storage.loadSettings(playerUuid);
+        SocialSettings settings;
+        boolean needsSave;
+        if (existingSettings.isPresent()) {
+            SocialSettings loadedSettings = existingSettings.get();
+            if (playerName != null && !playerName.isBlank() && !playerName.equals(loadedSettings.lastKnownName())) {
+                settings = loadedSettings.withLastKnownName(playerName);
+                needsSave = true;
+            } else {
+                settings = loadedSettings;
+                needsSave = false;
+            }
+        } else {
+            settings = SocialSettings.defaults(playerUuid, playerName);
+            needsSave = true;
+        }
+        if (needsSave) {
+            storage.saveSettings(settings);
+        }
 
         List<Friendship> loaded = storage.loadFriends(playerUuid);
         Set<UUID> set = ConcurrentHashMap.newKeySet();
+        List<UUID> missingNames = new ArrayList<>();
         for (Friendship f : loaded) {
             UUID friendId = f.other(playerUuid);
             set.add(friendId);
-            if (!nameCache.containsKey(friendId)) {
-                storage.findNameByUuid(friendId).ifPresent(n -> rememberName(friendId, n));
+            if (getCachedName(friendId) == null) {
+                missingNames.add(friendId);
             }
+        }
+        if (!missingNames.isEmpty()) {
+            Map<UUID, String> resolved = storage.findNamesByUuids(missingNames);
+            resolved.forEach(this::rememberName);
         }
 
         List<FriendRequest> incoming = storage.loadIncomingRequests(playerUuid, now);
@@ -124,27 +191,30 @@ public final class FriendService {
         }
 
         // Guard against race where unloadPlayer() ran while async loadPlayer() was in flight
-        Long activeGen = loadGeneration.get(playerUuid);
-        if (activeGen == null || activeGen != gen) {
-            return settings;
+        synchronized (lockForPlayer(playerUuid)) {
+            Long activeGen = loadGeneration.get(playerUuid);
+            if (activeGen == null || activeGen != gen) {
+                return settings;
+            }
+            settingsCache.put(playerUuid, settings);
+            friendsCache.put(playerUuid, set);
+            incomingRequestsCache.put(playerUuid, inMap);
+            outgoingRequestsCache.put(playerUuid, outMap);
         }
-
-        settingsCache.put(playerUuid, settings);
         rememberName(playerUuid, settings.lastKnownName());
-        friendsCache.put(playerUuid, set);
-        incomingRequestsCache.put(playerUuid, inMap);
-        outgoingRequestsCache.put(playerUuid, outMap);
 
         return settings;
     }
 
     public void unloadPlayer(UUID playerUuid) {
         if (playerUuid == null) return;
-        loadGeneration.remove(playerUuid);
-        friendsCache.remove(playerUuid);
-        settingsCache.remove(playerUuid);
-        incomingRequestsCache.remove(playerUuid);
-        outgoingRequestsCache.remove(playerUuid);
+        synchronized (lockForPlayer(playerUuid)) {
+            loadGeneration.remove(playerUuid);
+            friendsCache.remove(playerUuid);
+            settingsCache.remove(playerUuid);
+            incomingRequestsCache.remove(playerUuid);
+            outgoingRequestsCache.remove(playerUuid);
+        }
     }
 
     /** Clears all in-memory caches (e.g. when reconnecting to a different storage backend). */
@@ -154,7 +224,15 @@ public final class FriendService {
         settingsCache.clear();
         incomingRequestsCache.clear();
         outgoingRequestsCache.clear();
-        nameCache.clear();
+        synchronized (nameCacheLock) {
+            nameCache.clear();
+            uuidByLowerName.clear();
+        }
+    }
+
+    /** Returns {@code true} if the player's friend set is currently loaded in cache. */
+    public boolean hasCachedFriends(UUID playerUuid) {
+        return playerUuid != null && friendsCache.containsKey(playerUuid);
     }
 
     /** Non-blocking cache-only settings lookup for hot paths (chat, formatting, PAPI). */
@@ -203,7 +281,7 @@ public final class FriendService {
         if (uuid == null) return "";
         SocialSettings cached = settingsCache.get(uuid);
         if (cached != null && !cached.lastKnownName().isBlank()) return cached.lastKnownName();
-        String known = nameCache.get(uuid);
+        String known = getCachedName(uuid);
         if (known != null && !known.isBlank()) return known;
         return uuid.toString().substring(0, 8);
     }
@@ -214,8 +292,10 @@ public final class FriendService {
         // Do not permanently cache offline players in settingsCache (prevents unbounded growth)
         SocialSettings loaded = storageSupplier.get().loadSettings(playerUuid)
                 .orElseGet(() -> SocialSettings.defaults(playerUuid, fallbackName));
-        if (loadGeneration.containsKey(playerUuid)) {
-            settingsCache.put(playerUuid, loaded);
+        synchronized (lockForPlayer(playerUuid)) {
+            if (loadGeneration.containsKey(playerUuid)) {
+                settingsCache.putIfAbsent(playerUuid, loaded);
+            }
         }
         rememberName(playerUuid, loaded.lastKnownName());
         return loaded;
@@ -223,8 +303,10 @@ public final class FriendService {
 
     public SocialSettings updateSettings(SocialSettings updated) {
         if (storageSupplier.get().saveSettings(updated)) {
-            if (loadGeneration.containsKey(updated.uuid()) || settingsCache.containsKey(updated.uuid())) {
-                settingsCache.put(updated.uuid(), updated);
+            synchronized (lockForPlayer(updated.uuid())) {
+                if (loadGeneration.containsKey(updated.uuid()) || settingsCache.containsKey(updated.uuid())) {
+                    settingsCache.put(updated.uuid(), updated);
+                }
             }
             rememberName(updated.uuid(), updated.lastKnownName());
         }
@@ -279,19 +361,21 @@ public final class FriendService {
 
     public Optional<UUID> resolveUuidByName(String name) {
         if (name == null || name.isBlank()) return Optional.empty();
+        String lower = name.trim().toLowerCase(Locale.ROOT);
+        UUID indexed = uuidByLowerName.get(lower);
+        if (indexed != null) return Optional.of(indexed);
         for (SocialSettings s : settingsCache.values()) {
             if (name.equalsIgnoreCase(s.lastKnownName())) return Optional.of(s.uuid());
         }
-        for (Map.Entry<UUID, String> entry : nameCache.entrySet()) {
-            if (name.equalsIgnoreCase(entry.getValue())) return Optional.of(entry.getKey());
-        }
-        return storageSupplier.get().findUuidByName(name);
+        Optional<UUID> fromDb = storageSupplier.get().findUuidByName(name);
+        fromDb.ifPresent(uuid -> rememberName(uuid, name.trim()));
+        return fromDb;
     }
 
     public String resolveName(UUID uuid) {
         SocialSettings cached = settingsCache.get(uuid);
         if (cached != null && !cached.lastKnownName().isBlank()) return cached.lastKnownName();
-        String cachedName = nameCache.get(uuid);
+        String cachedName = getCachedName(uuid);
         if (cachedName != null && !cachedName.isBlank()) return cachedName;
         Optional<String> fromDb = storageSupplier.get().findNameByUuid(uuid);
         fromDb.ifPresent(n -> rememberName(uuid, n));
@@ -306,8 +390,7 @@ public final class FriendService {
         int senderMax = limitResolver.maxFriends(senderUuid, cfg.maxFriends());
         int targetMax = limitResolver.maxFriends(targetUuid, cfg.maxFriends());
 
-        FriendRequest request;
-        synchronized (friendLock) {
+        FriendActionResult outcome = withPairLock(senderUuid, targetUuid, () -> {
             if (areFriends(senderUuid, targetUuid)) {
                 return FriendActionResult.of(ActionStatus.ALREADY_FRIENDS);
             }
@@ -315,6 +398,22 @@ public final class FriendService {
             Set<UUID> senderFriends = getFriendUuids(senderUuid);
             if (senderMax > 0 && senderFriends.size() >= senderMax) {
                 return FriendActionResult.of(ActionStatus.MAX_FRIENDS_REACHED);
+            }
+
+            long now = System.currentTimeMillis();
+            Storage storage = storageSupplier.get();
+
+            // If target already sent us a request, accept it automatically even if target disabled new incoming requests
+            List<FriendRequest> myIncoming = new ArrayList<>(getIncomingRequests(senderUuid));
+            Optional<FriendRequest> reverse = myIncoming.stream()
+                    .filter(r -> r.senderUuid().equals(targetUuid) && !r.isExpired(now))
+                    .findFirst();
+            if (reverse.isPresent()) {
+                FriendActionResult accepted = acceptRequestLocked(senderUuid, targetUuid, senderMax, targetMax);
+                if (accepted.status() == ActionStatus.SUCCESS) {
+                    return new FriendActionResult(ActionStatus.AUTO_ACCEPTED, accepted.friendship(), reverse.get());
+                }
+                return accepted;
             }
 
             SocialSettings targetSettings = getSettings(targetUuid, targetName);
@@ -327,22 +426,6 @@ public final class FriendService {
                 return FriendActionResult.of(ActionStatus.TARGET_MAX_FRIENDS_REACHED);
             }
 
-            long now = System.currentTimeMillis();
-            Storage storage = storageSupplier.get();
-
-            // If target already sent us a request, accept it automatically
-            List<FriendRequest> myIncoming = new ArrayList<>(getIncomingRequests(senderUuid));
-            Optional<FriendRequest> reverse = myIncoming.stream()
-                    .filter(r -> r.senderUuid().equals(targetUuid) && !r.isExpired(now))
-                    .findFirst();
-            if (reverse.isPresent()) {
-                FriendActionResult accepted = acceptRequestLocked(senderUuid, senderName, targetUuid, cfg, senderMax, targetMax);
-                if (accepted.status() == ActionStatus.SUCCESS) {
-                    return new FriendActionResult(ActionStatus.AUTO_ACCEPTED, accepted.friendship(), reverse.get());
-                }
-                return accepted;
-            }
-
             // Check duplicate outgoing request
             Collection<FriendRequest> outgoing = getOutgoingRequests(senderUuid);
             boolean alreadyPending = outgoing.stream()
@@ -352,7 +435,7 @@ public final class FriendService {
             }
 
             long expiresAt = now + Math.max(10L, cfg.friendRequestExpireSeconds()) * 1_000L;
-            request = new FriendRequest(senderUuid, senderName, targetUuid, targetName, now, expiresAt);
+            FriendRequest request = new FriendRequest(senderUuid, senderName, targetUuid, targetName, now, expiresAt);
             if (!storage.saveFriendRequest(request)) {
                 return FriendActionResult.of(ActionStatus.STORAGE_ERROR);
             }
@@ -368,14 +451,18 @@ public final class FriendService {
             if (senderOut != null) {
                 senderOut.put(targetUuid, request);
             }
-        }
+            return new FriendActionResult(ActionStatus.SUCCESS, null, request);
+        });
 
-        if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
+        if (outcome.status() == ActionStatus.AUTO_ACCEPTED && outcome.friendship() != null) {
+            notifyFriendAccepted(cfg, senderUuid, senderName, targetUuid, outcome.friendship());
+        } else if (outcome.status() == ActionStatus.SUCCESS && outcome.request() != null
+                && cfg.proxySyncEnabled() && messenger.isEnabled()) {
             messenger.send(new SyncMessage.FriendRequestSent(
-                    platform.serverId(), senderUuid, senderName, targetUuid, targetName, request.expiresAtMillis()));
+                    platform.serverId(), senderUuid, senderName, targetUuid, targetName, outcome.request().expiresAtMillis()));
         }
 
-        return new FriendActionResult(ActionStatus.SUCCESS, null, request);
+        return outcome;
     }
 
     public FriendActionResult acceptRequest(UUID accepterUuid, String accepterName, UUID requesterUuid) {
@@ -386,13 +473,26 @@ public final class FriendService {
         int accepterMax = limitResolver.maxFriends(accepterUuid, cfg.maxFriends());
         int requesterMax = limitResolver.maxFriends(requesterUuid, cfg.maxFriends());
 
-        synchronized (friendLock) {
-            return acceptRequestLocked(accepterUuid, accepterName, requesterUuid, cfg, accepterMax, requesterMax);
+        FriendActionResult outcome = withPairLock(accepterUuid, requesterUuid, () ->
+                acceptRequestLocked(accepterUuid, requesterUuid, accepterMax, requesterMax));
+
+        if (outcome.status() == ActionStatus.SUCCESS && outcome.friendship() != null) {
+            notifyFriendAccepted(cfg, accepterUuid, accepterName, requesterUuid, outcome.friendship());
         }
+        return outcome;
     }
 
-    private FriendActionResult acceptRequestLocked(UUID accepterUuid, String accepterName, UUID requesterUuid,
-                                                   SocialFeatureConfig cfg, int accepterMax, int requesterMax) {
+    private void notifyFriendAccepted(SocialFeatureConfig cfg, UUID accepterUuid, String accepterName,
+                                      UUID requesterUuid, Friendship friendship) {
+        if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
+            messenger.send(new SyncMessage.FriendAccepted(
+                    platform.serverId(), accepterUuid, accepterName, requesterUuid, friendship.createdAtMillis()));
+        }
+        eventListener.onFriendAdded(friendship, accepterUuid);
+    }
+
+    private FriendActionResult acceptRequestLocked(UUID accepterUuid, UUID requesterUuid,
+                                                   int accepterMax, int requesterMax) {
         long now = System.currentTimeMillis();
         Optional<FriendRequest> found = getIncomingRequests(accepterUuid).stream()
                 .filter(r -> r.senderUuid().equals(requesterUuid) && !r.isExpired(now))
@@ -417,7 +517,18 @@ public final class FriendService {
         Storage storage = storageSupplier.get();
         Friendship friendship = Friendship.of(accepterUuid, requesterUuid, now);
         if (!storage.saveFriendship(friendship)) {
-            return FriendActionResult.of(ActionStatus.STORAGE_ERROR);
+            // INSERT IGNORE returns 0 when friendship already exists in shared SQL (e.g. concurrent proxy accept)
+            boolean existsInStorage = storage.loadFriends(accepterUuid).stream()
+                    .anyMatch(f -> f.other(accepterUuid).equals(requesterUuid));
+            if (!existsInStorage) {
+                return FriendActionResult.of(ActionStatus.STORAGE_ERROR);
+            }
+            storage.deleteFriendRequest(requesterUuid, accepterUuid);
+            storage.deleteFriendRequest(accepterUuid, requesterUuid);
+            removeRequestFromCaches(requesterUuid, accepterUuid);
+            removeRequestFromCaches(accepterUuid, requesterUuid);
+            addFriendshipToCache(accepterUuid, requesterUuid);
+            return FriendActionResult.of(ActionStatus.ALREADY_FRIENDS);
         }
 
         storage.deleteFriendRequest(requesterUuid, accepterUuid);
@@ -426,27 +537,34 @@ public final class FriendService {
         removeRequestFromCaches(accepterUuid, requesterUuid);
         addFriendshipToCache(accepterUuid, requesterUuid);
 
-        if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
-            messenger.send(new SyncMessage.FriendAccepted(
-                    platform.serverId(), accepterUuid, accepterName, requesterUuid, now));
-        }
-        eventListener.onFriendAdded(friendship, accepterUuid);
-
         return new FriendActionResult(ActionStatus.SUCCESS, friendship, found.get());
     }
 
     public FriendActionResult denyRequest(UUID targetUuid, UUID requesterUuid) {
+        return removePendingRequest(requesterUuid, targetUuid);
+    }
+
+    /** Cancels an outgoing friend request sent by {@code senderUuid} to {@code targetUuid}. */
+    public FriendActionResult cancelRequest(UUID senderUuid, UUID targetUuid) {
         SocialFeatureConfig cfg = configSupplier.get();
-        synchronized (friendLock) {
+        if (!cfg.friendsEnabled()) return FriendActionResult.of(ActionStatus.FEATURE_DISABLED);
+        if (senderUuid.equals(targetUuid)) return FriendActionResult.of(ActionStatus.SELF_NOT_ALLOWED);
+        return removePendingRequest(senderUuid, targetUuid);
+    }
+
+    private FriendActionResult removePendingRequest(UUID senderUuid, UUID targetUuid) {
+        SocialFeatureConfig cfg = configSupplier.get();
+        boolean removed = withPairLock(senderUuid, targetUuid, () -> {
             Storage storage = storageSupplier.get();
-            boolean removedDb = storage.deleteFriendRequest(requesterUuid, targetUuid);
-            boolean removedCache = removeRequestFromCaches(requesterUuid, targetUuid);
-            if (!removedDb && !removedCache) {
-                return FriendActionResult.of(ActionStatus.REQUEST_NOT_FOUND);
-            }
+            boolean removedDb = storage.deleteFriendRequest(senderUuid, targetUuid);
+            boolean removedCache = removeRequestFromCaches(senderUuid, targetUuid);
+            return removedDb || removedCache;
+        });
+        if (!removed) {
+            return FriendActionResult.of(ActionStatus.REQUEST_NOT_FOUND);
         }
         if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
-            messenger.send(new SyncMessage.FriendRequestDenied(platform.serverId(), requesterUuid, targetUuid));
+            messenger.send(new SyncMessage.FriendRequestDenied(platform.serverId(), senderUuid, targetUuid));
         }
         return FriendActionResult.of(ActionStatus.SUCCESS);
     }
@@ -456,13 +574,14 @@ public final class FriendService {
         if (!cfg.friendsEnabled()) return FriendActionResult.of(ActionStatus.FEATURE_DISABLED);
         if (actorUuid.equals(targetUuid)) return FriendActionResult.of(ActionStatus.SELF_NOT_ALLOWED);
 
-        synchronized (friendLock) {
+        boolean deleted = withPairLock(actorUuid, targetUuid, () -> {
             Storage storage = storageSupplier.get();
-            boolean deleted = storage.deleteFriendship(actorUuid, targetUuid);
+            boolean removed = storage.deleteFriendship(actorUuid, targetUuid);
             removeFriendshipFromCache(actorUuid, targetUuid);
-            if (!deleted) {
-                return FriendActionResult.of(ActionStatus.NOT_FRIENDS);
-            }
+            return removed;
+        });
+        if (!deleted) {
+            return FriendActionResult.of(ActionStatus.NOT_FRIENDS);
         }
 
         if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
@@ -536,12 +655,22 @@ public final class FriendService {
         storageSupplier.get().purgeExpiredFriendRequests(now);
     }
 
+    private String getCachedName(UUID uuid) {
+        synchronized (nameCacheLock) {
+            return nameCache.get(uuid);
+        }
+    }
+
     private void rememberName(UUID uuid, String name) {
         if (uuid == null || name == null || name.isBlank()) return;
-        if (nameCache.size() >= MAX_NAME_CACHE_SIZE && !nameCache.containsKey(uuid)) {
-            nameCache.clear();
+        String trimmed = name.trim();
+        synchronized (nameCacheLock) {
+            String previous = nameCache.put(uuid, trimmed);
+            if (previous != null && !previous.equalsIgnoreCase(trimmed)) {
+                uuidByLowerName.remove(previous.toLowerCase(Locale.ROOT), uuid);
+            }
+            uuidByLowerName.put(trimmed.toLowerCase(Locale.ROOT), uuid);
         }
-        nameCache.put(uuid, name);
     }
 
     private void addFriendshipToCache(UUID a, UUID b) {

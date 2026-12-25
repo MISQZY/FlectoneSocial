@@ -14,11 +14,14 @@ import org.misqzy.flectonesocial.common.storage.Storage;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -65,11 +68,36 @@ public final class PartyService {
     private volatile LimitResolver limitResolver = LimitResolver.DEFAULT;
     private volatile SocialEventListener eventListener = SocialEventListener.NOOP;
 
+    private static final int PERSISTENCE_STRIPES = 32;
+    private static final long TOMBSTONE_RETENTION_MS = 60_000L;
+
+    private record PersistedState(long lastVersion, long lastFullVersion, boolean disbanded, long updatedAtMillis) {}
+
     private final Map<UUID, Party> partiesById = new ConcurrentHashMap<>();
     private final Map<UUID, UUID> partyIdByPlayer = new ConcurrentHashMap<>();
-    private final Map<UUID, Map<UUID, PartyInvite>> invitesByTarget = new ConcurrentHashMap<>();
+    private final ExpiringInviteStore<UUID, PartyInvite> inviteStore = new ExpiringInviteStore<>();
     private final Map<UUID, Long> emptySinceByParty = new ConcurrentHashMap<>();
+    private final Map<UUID, PersistedState> persistedStateByParty = new ConcurrentHashMap<>();
+    private final AtomicLong mutationSequence = new AtomicLong();
     private final Object partyLock = new Object();
+    private final Object[] persistenceLocks = createPersistenceLocks();
+
+    private static Object[] createPersistenceLocks() {
+        Object[] locks = new Object[PERSISTENCE_STRIPES];
+        for (int i = 0; i < PERSISTENCE_STRIPES; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private Object persistenceLockFor(UUID partyId) {
+        return persistenceLocks[Math.floorMod(partyId.hashCode(), PERSISTENCE_STRIPES)];
+    }
+
+    private Party partyOfActorLocked(UUID actorUuid) {
+        UUID partyId = partyIdByPlayer.get(actorUuid);
+        return partyId == null ? null : partiesById.get(partyId);
+    }
 
     public PartyService(Platform platform, NetworkMessenger messenger,
                         Supplier<SocialFeatureConfig> configSupplier, FriendService friendService) {
@@ -89,16 +117,21 @@ public final class PartyService {
         Storage storage = storageSupplier != null ? storageSupplier.get() : null;
         if (storage == null) return;
         List<Party> loaded = storage.loadAllParties();
-        synchronized (partyLock) {
-            partiesById.clear();
-            partyIdByPlayer.clear();
-            emptySinceByParty.clear();
-            for (Party p : loaded) {
-                partiesById.put(p.id(), p);
-                for (UUID memberUuid : p.members().keySet()) {
-                    partyIdByPlayer.put(memberUuid, p.id());
-                }
+        Map<UUID, Party> freshParties = new LinkedHashMap<>(loaded.size());
+        Map<UUID, UUID> freshByPlayer = new LinkedHashMap<>();
+        for (Party p : loaded) {
+            freshParties.put(p.id(), p);
+            for (UUID memberUuid : p.members().keySet()) {
+                freshByPlayer.put(memberUuid, p.id());
             }
+        }
+        synchronized (partyLock) {
+            partiesById.putAll(freshParties);
+            partiesById.keySet().retainAll(freshParties.keySet());
+            partyIdByPlayer.putAll(freshByPlayer);
+            partyIdByPlayer.keySet().retainAll(freshByPlayer.keySet());
+            emptySinceByParty.keySet().retainAll(freshParties.keySet());
+            persistedStateByParty.clear();
         }
     }
 
@@ -110,32 +143,85 @@ public final class PartyService {
         if (playerUuid == null) return;
         Storage storage = storageSupplier != null ? storageSupplier.get() : null;
         if (storage == null) return;
+        long startSeq = mutationSequence.get();
         Optional<Party> loadedOpt = storage.loadPartyForPlayer(playerUuid);
+        if (loadedOpt.isPresent()) {
+            Party incoming = loadedOpt.get();
+            synchronized (partyLock) {
+                // If any local or remote party mutation occurred while SQL was in flight, do not overwrite with a stale SQL snapshot
+                if (mutationSequence.get() != startSeq) {
+                    return;
+                }
+                PersistedState state = persistedStateByParty.get(incoming.id());
+                if (state != null && state.disbanded()) {
+                    return;
+                }
+                applyStoragePartySnapshotLocked(incoming);
+            }
+            return;
+        }
+
+        UUID cachedPartyId;
         synchronized (partyLock) {
-            if (loadedOpt.isPresent()) {
-                Party incoming = loadedOpt.get();
-                Party old = partiesById.put(incoming.id(), incoming);
-                if (old != null) {
-                    for (UUID oldMember : old.members().keySet()) {
-                        if (!incoming.isMember(oldMember)) {
-                            partyIdByPlayer.remove(oldMember, incoming.id());
-                        }
-                    }
+            if (mutationSequence.get() != startSeq) {
+                return;
+            }
+            cachedPartyId = partyIdByPlayer.get(playerUuid);
+        }
+        if (cachedPartyId == null) return;
+
+        // Player is not in a party in SQL: check whether the whole party was disbanded or only this player left/was kicked
+        Optional<Party> remainingPartyOpt = storage.loadPartyById(cachedPartyId);
+        synchronized (partyLock) {
+            if (mutationSequence.get() != startSeq) {
+                return;
+            }
+            if (!cachedPartyId.equals(partyIdByPlayer.get(playerUuid))) {
+                return;
+            }
+            if (remainingPartyOpt.isPresent()) {
+                PersistedState state = persistedStateByParty.get(cachedPartyId);
+                if (state != null && state.disbanded()) {
+                    removePartyLocked(cachedPartyId);
+                } else {
+                    applyStoragePartySnapshotLocked(remainingPartyOpt.get());
                 }
-                for (UUID member : incoming.members().keySet()) {
-                    partyIdByPlayer.put(member, incoming.id());
-                }
-                emptySinceByParty.remove(incoming.id());
             } else {
-                UUID cachedPartyId = partyIdByPlayer.get(playerUuid);
-                if (cachedPartyId != null) {
-                    Party cached = partiesById.get(cachedPartyId);
-                    if (cached != null) {
-                        // Party was disbanded on another server while this server was empty
-                        removePartyLocked(cachedPartyId);
-                    }
+                removePartyLocked(cachedPartyId);
+            }
+        }
+    }
+
+    private void applyStoragePartySnapshotLocked(Party incoming) {
+        Party old = partiesById.put(incoming.id(), incoming);
+        if (old != null) {
+            for (UUID oldMember : old.members().keySet()) {
+                if (!incoming.isMember(oldMember)) {
+                    partyIdByPlayer.remove(oldMember, incoming.id());
                 }
             }
+        }
+        for (UUID member : incoming.members().keySet()) {
+            UUID prevPartyId = partyIdByPlayer.put(member, incoming.id());
+            if (prevPartyId != null && !prevPartyId.equals(incoming.id())) {
+                detachMemberFromPartyLocked(prevPartyId, member);
+            }
+        }
+        emptySinceByParty.remove(incoming.id());
+    }
+
+    private void detachMemberFromPartyLocked(UUID partyId, UUID memberUuid) {
+        Party prevParty = partiesById.get(partyId);
+        if (prevParty == null || !prevParty.isMember(memberUuid)) return;
+        Party shrunk = prevParty.withoutMember(memberUuid);
+        if (shrunk.size() == 0) {
+            partiesById.remove(partyId);
+            emptySinceByParty.remove(partyId);
+        } else {
+            if (shrunk.isLeader(memberUuid)) {
+                shrunk = shrunk.withLeader(pickNextLeader(shrunk));
+            }
+            partiesById.put(partyId, shrunk);
         }
     }
 
@@ -175,10 +261,11 @@ public final class PartyService {
 
     public List<PartyInvite> getInvitesFor(UUID targetUuid) {
         long now = System.currentTimeMillis();
-        Map<UUID, PartyInvite> map = invitesByTarget.get(targetUuid);
-        if (map == null) return List.of();
-        map.values().removeIf(i -> i.isExpired(now) || !partiesById.containsKey(i.partyId()));
-        return List.copyOf(map.values());
+        return inviteStore.getAllValid(
+                targetUuid,
+                now,
+                i -> i.isExpired(now),
+                i -> partiesById.containsKey(i.partyId()));
     }
 
     public PartyResult createParty(UUID leaderUuid, String leaderName, String customName) {
@@ -186,6 +273,7 @@ public final class PartyService {
         if (!cfg.partiesEnabled()) return PartyResult.of(Status.FEATURE_DISABLED);
 
         Party created;
+        long seq;
         synchronized (partyLock) {
             if (partyIdByPlayer.containsKey(leaderUuid)) {
                 return PartyResult.of(Status.ALREADY_IN_PARTY);
@@ -198,9 +286,10 @@ public final class PartyService {
             created = new Party(partyId, name, leaderUuid, false, now, members);
             partiesById.put(partyId, created);
             partyIdByPlayer.put(leaderUuid, partyId);
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(created);
+        broadcastPartyUpdated(created, seq, false);
         eventListener.onPartyCreated(created);
         return PartyResult.ok(created);
     }
@@ -222,6 +311,7 @@ public final class PartyService {
         Party party;
         PartyInvite invite;
         boolean newlyCreated = false;
+        long seq = 0L;
         synchronized (partyLock) {
             if (partyIdByPlayer.containsKey(targetUuid)) {
                 return PartyResult.of(Status.TARGET_ALREADY_IN_PARTY);
@@ -241,6 +331,7 @@ public final class PartyService {
                 partiesById.put(partyId, party);
                 partyIdByPlayer.put(inviterUuid, partyId);
                 newlyCreated = true;
+                seq = mutationSequence.incrementAndGet();
             } else {
                 party = partiesById.get(existingId);
                 if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
@@ -255,11 +346,11 @@ public final class PartyService {
             }
             long expiresAt = System.currentTimeMillis() + Math.max(10L, cfg.partyInviteExpireSeconds()) * 1_000L;
             invite = new PartyInvite(party.id(), inviterUuid, inviterName, targetUuid, expiresAt);
-            invitesByTarget.computeIfAbsent(targetUuid, ignored -> new ConcurrentHashMap<>()).put(party.id(), invite);
+            inviteStore.put(targetUuid, party.id(), invite);
         }
 
         if (newlyCreated) {
-            broadcastPartyUpdated(party);
+            broadcastPartyUpdated(party, seq, false);
             eventListener.onPartyCreated(party);
         }
         if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
@@ -274,29 +365,24 @@ public final class PartyService {
         if (!cfg.partiesEnabled()) return PartyResult.of(Status.FEATURE_DISABLED);
 
         Party updated;
+        long seq;
         synchronized (partyLock) {
             if (partyIdByPlayer.containsKey(playerUuid)) {
                 return PartyResult.of(Status.ALREADY_IN_PARTY);
             }
             long now = System.currentTimeMillis();
-            Map<UUID, PartyInvite> map = invitesByTarget.get(playerUuid);
-            PartyInvite chosen = null;
-            if (map != null) {
-                map.values().removeIf(i -> i.isExpired(now));
-                for (PartyInvite inv : map.values()) {
-                    if (inviterOrPartyUuid == null
+            PartyInvite chosen = inviteStore.findFirst(
+                    playerUuid,
+                    now,
+                    i -> i.isExpired(now),
+                    inv -> inviterOrPartyUuid == null
                             || inv.partyId().equals(inviterOrPartyUuid)
-                            || inv.inviterUuid().equals(inviterOrPartyUuid)) {
-                        chosen = inv;
-                        break;
-                    }
-                }
-            }
+                            || inv.inviterUuid().equals(inviterOrPartyUuid));
             if (chosen == null) return PartyResult.of(Status.INVITE_NOT_FOUND);
 
             Party party = partiesById.get(chosen.partyId());
             if (party == null) {
-                map.remove(chosen.partyId());
+                inviteStore.remove(playerUuid, chosen.partyId());
                 return PartyResult.of(Status.PARTY_NOT_FOUND);
             }
             int maxSize = limitResolver.maxPartySize(party.leaderUuid(), cfg.maxPartySize());
@@ -306,10 +392,11 @@ public final class PartyService {
             updated = party.withMember(new PartyMember(playerUuid, playerName, PartyRole.MEMBER, now));
             partiesById.put(updated.id(), updated);
             partyIdByPlayer.put(playerUuid, updated.id());
-            map.remove(chosen.partyId());
+            inviteStore.remove(playerUuid, chosen.partyId());
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, false);
         eventListener.onPartyMemberJoined(updated, playerUuid);
         return PartyResult.ok(updated);
     }
@@ -318,6 +405,7 @@ public final class PartyService {
         Party previous;
         Party updated = null;
         boolean disbanded = false;
+        long seq;
         synchronized (partyLock) {
             UUID partyId = partyIdByPlayer.remove(playerUuid);
             if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
@@ -327,6 +415,7 @@ public final class PartyService {
             Party remaining = previous.withoutMember(playerUuid);
             if (remaining.size() == 0) {
                 partiesById.remove(partyId);
+                emptySinceByParty.remove(partyId);
                 disbanded = true;
             } else {
                 if (remaining.isLeader(playerUuid)) {
@@ -336,15 +425,16 @@ public final class PartyService {
                 partiesById.put(partyId, remaining);
                 updated = remaining;
             }
+            seq = mutationSequence.incrementAndGet();
         }
 
         eventListener.onPartyMemberLeft(previous, playerUuid, false);
         if (disbanded) {
-            broadcastPartyDisbanded(previous.id(), playerUuid);
+            broadcastPartyDisbanded(previous.id(), playerUuid, seq);
             eventListener.onPartyDisbanded(previous, playerUuid);
             return PartyResult.ok(previous);
         }
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, false);
         return PartyResult.ok(updated);
     }
 
@@ -352,10 +442,9 @@ public final class PartyService {
         if (actorUuid.equals(targetUuid)) return PartyResult.of(Status.SELF_NOT_ALLOWED);
 
         Party updated;
+        long seq;
         synchronized (partyLock) {
-            UUID partyId = partyIdByPlayer.get(actorUuid);
-            if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
-            Party party = partiesById.get(partyId);
+            Party party = partyOfActorLocked(actorUuid);
             if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
 
             PartyMember actor = party.member(actorUuid).orElse(null);
@@ -366,11 +455,12 @@ public final class PartyService {
             }
 
             updated = party.withoutMember(targetUuid);
-            partiesById.put(partyId, updated);
+            partiesById.put(party.id(), updated);
             partyIdByPlayer.remove(targetUuid);
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, false);
         eventListener.onPartyMemberLeft(updated, targetUuid, true);
         return PartyResult.ok(updated);
     }
@@ -379,19 +469,19 @@ public final class PartyService {
         if (actorUuid.equals(newLeaderUuid)) return PartyResult.of(Status.SELF_NOT_ALLOWED);
 
         Party updated;
+        long seq;
         synchronized (partyLock) {
-            UUID partyId = partyIdByPlayer.get(actorUuid);
-            if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
-            Party party = partiesById.get(partyId);
+            Party party = partyOfActorLocked(actorUuid);
             if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
             if (!party.isLeader(actorUuid)) return PartyResult.of(Status.NO_PERMISSION);
             if (!party.isMember(newLeaderUuid)) return PartyResult.of(Status.TARGET_NOT_IN_PARTY);
 
             updated = party.withLeader(newLeaderUuid);
-            partiesById.put(partyId, updated);
+            partiesById.put(party.id(), updated);
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, false);
         return PartyResult.ok(updated);
     }
 
@@ -400,10 +490,9 @@ public final class PartyService {
         if (newRole == null || newRole == PartyRole.LEADER) return PartyResult.of(Status.INVALID_ROLE_CHANGE);
 
         Party updated;
+        long seq;
         synchronized (partyLock) {
-            UUID partyId = partyIdByPlayer.get(actorUuid);
-            if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
-            Party party = partiesById.get(partyId);
+            Party party = partyOfActorLocked(actorUuid);
             if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
             if (!party.isLeader(actorUuid)) return PartyResult.of(Status.NO_PERMISSION);
 
@@ -412,10 +501,11 @@ public final class PartyService {
             if (target.role() == newRole) return PartyResult.of(Status.INVALID_ROLE_CHANGE);
 
             updated = party.withMember(target.withRole(newRole));
-            partiesById.put(partyId, updated);
+            partiesById.put(party.id(), updated);
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, false);
         return PartyResult.ok(updated);
     }
 
@@ -431,6 +521,7 @@ public final class PartyService {
         if (playerUuid == null) return;
         long now = System.currentTimeMillis();
         Party disbanded = null;
+        long disbandSeq = 0L;
         synchronized (partyLock) {
             UUID partyId = partyIdByPlayer.get(playerUuid);
             if (partyId == null) return;
@@ -446,13 +537,14 @@ public final class PartyService {
                 boolean proxyActive = cfg.proxySyncEnabled() && messenger.isEnabled();
                 if (graceSeconds == 0 && !proxyActive) {
                     disbanded = removePartyLocked(partyId);
+                    disbandSeq = mutationSequence.incrementAndGet();
                 } else if (graceSeconds >= 0) {
                     emptySinceByParty.putIfAbsent(partyId, now);
                 }
             }
         }
         if (disbanded != null) {
-            broadcastPartyDisbanded(disbanded.id(), disbanded.leaderUuid());
+            broadcastPartyDisbanded(disbanded.id(), disbanded.leaderUuid(), disbandSeq);
             eventListener.onPartyDisbanded(disbanded, disbanded.leaderUuid());
         }
     }
@@ -467,6 +559,7 @@ public final class PartyService {
         long graceMillis = effectiveGraceSeconds * 1_000L;
 
         List<Party> toDisband = new ArrayList<>();
+        long disbandSeq = 0L;
         synchronized (partyLock) {
             for (Party party : new ArrayList<>(partiesById.values())) {
                 boolean anyOnline = party.members().keySet().stream().anyMatch(isOnline);
@@ -483,9 +576,12 @@ public final class PartyService {
                     }
                 }
             }
+            if (!toDisband.isEmpty()) {
+                disbandSeq = mutationSequence.incrementAndGet();
+            }
         }
         for (Party p : toDisband) {
-            broadcastPartyDisbanded(p.id(), p.leaderUuid());
+            broadcastPartyDisbanded(p.id(), p.leaderUuid(), disbandSeq);
             eventListener.onPartyDisbanded(p, p.leaderUuid());
         }
         return toDisband.size();
@@ -514,18 +610,18 @@ public final class PartyService {
         if (trimmed.isEmpty()) return PartyResult.of(Status.INVALID_NAME);
 
         Party updated;
+        long seq;
         synchronized (partyLock) {
-            UUID partyId = partyIdByPlayer.get(actorUuid);
-            if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
-            Party party = partiesById.get(partyId);
+            Party party = partyOfActorLocked(actorUuid);
             if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
             if (!party.isLeader(actorUuid)) return PartyResult.of(Status.NO_PERMISSION);
 
             updated = party.withName(trimmed);
-            partiesById.put(partyId, updated);
+            partiesById.put(party.id(), updated);
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, true);
         return PartyResult.ok(updated);
     }
 
@@ -534,18 +630,18 @@ public final class PartyService {
         if (!cfg.partiesEnabled()) return PartyResult.of(Status.FEATURE_DISABLED);
 
         Party updated;
+        long seq;
         synchronized (partyLock) {
-            UUID partyId = partyIdByPlayer.get(actorUuid);
-            if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
-            Party party = partiesById.get(partyId);
+            Party party = partyOfActorLocked(actorUuid);
             if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
             if (!party.isLeader(actorUuid)) return PartyResult.of(Status.NO_PERMISSION);
 
             updated = party.withOpen(!party.open());
-            partiesById.put(partyId, updated);
+            partiesById.put(party.id(), updated);
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, true);
         return PartyResult.ok(updated);
     }
 
@@ -555,13 +651,12 @@ public final class PartyService {
         if (playerUuid.equals(leaderUuid)) return PartyResult.of(Status.SELF_NOT_ALLOWED);
 
         Party updated;
+        long seq;
         synchronized (partyLock) {
             if (partyIdByPlayer.containsKey(playerUuid)) {
                 return PartyResult.of(Status.ALREADY_IN_PARTY);
             }
-            UUID partyId = partyIdByPlayer.get(leaderUuid);
-            if (partyId == null) return PartyResult.of(Status.PARTY_NOT_FOUND);
-            Party party = partiesById.get(partyId);
+            Party party = partyOfActorLocked(leaderUuid);
             if (party == null) return PartyResult.of(Status.PARTY_NOT_FOUND);
             if (!party.open()) return PartyResult.of(Status.PARTY_NOT_OPEN);
             int maxSize = limitResolver.maxPartySize(party.leaderUuid(), cfg.maxPartySize());
@@ -570,78 +665,94 @@ public final class PartyService {
             }
 
             updated = party.withMember(new PartyMember(playerUuid, playerName, PartyRole.MEMBER, System.currentTimeMillis()));
-            partiesById.put(partyId, updated);
-            partyIdByPlayer.put(playerUuid, partyId);
-
-            Map<UUID, PartyInvite> targetInvites = invitesByTarget.get(playerUuid);
-            if (targetInvites != null) targetInvites.remove(partyId);
+            partiesById.put(party.id(), updated);
+            partyIdByPlayer.put(playerUuid, party.id());
+            inviteStore.remove(playerUuid, party.id());
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyUpdated(updated);
+        broadcastPartyUpdated(updated, seq, false);
         eventListener.onPartyMemberJoined(updated, playerUuid);
         return PartyResult.ok(updated);
     }
 
     public PartyResult disband(UUID actorUuid) {
         Party removed;
+        long seq;
         synchronized (partyLock) {
-            UUID partyId = partyIdByPlayer.get(actorUuid);
-            if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
-            Party party = partiesById.get(partyId);
+            Party party = partyOfActorLocked(actorUuid);
             if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
             if (!party.isLeader(actorUuid)) return PartyResult.of(Status.NO_PERMISSION);
 
-            removed = removePartyLocked(partyId);
+            removed = removePartyLocked(party.id());
+            seq = mutationSequence.incrementAndGet();
         }
 
-        broadcastPartyDisbanded(removed.id(), actorUuid);
+        broadcastPartyDisbanded(removed.id(), actorUuid, seq);
         eventListener.onPartyDisbanded(removed, actorUuid);
         return PartyResult.ok(removed);
     }
 
-    public void applyRemotePartyUpdated(SyncMessage.PartyUpdated msg) {
-        if (msg.originServer().equals(platform.serverId())) return;
+    /** Applies a remote party snapshot and returns the UUIDs of members removed from the party. */
+    public Set<UUID> applyRemotePartyUpdated(SyncMessage.PartyUpdated msg) {
+        if (msg.originServer().equals(platform.serverId())) return Set.of();
         Party incoming = msg.party();
+        Set<UUID> removedMembers = new LinkedHashSet<>();
         synchronized (partyLock) {
             Party old = partiesById.put(incoming.id(), incoming);
             if (old != null) {
                 for (UUID oldMember : old.members().keySet()) {
                     if (!incoming.isMember(oldMember)) {
                         partyIdByPlayer.remove(oldMember, incoming.id());
+                        removedMembers.add(oldMember);
                     }
                 }
             }
             for (UUID member : incoming.members().keySet()) {
-                partyIdByPlayer.put(member, incoming.id());
+                UUID prevPartyId = partyIdByPlayer.put(member, incoming.id());
+                if (prevPartyId != null && !prevPartyId.equals(incoming.id())) {
+                    detachMemberFromPartyLocked(prevPartyId, member);
+                }
             }
+            mutationSequence.incrementAndGet();
         }
+        return removedMembers;
     }
 
-    public void applyRemotePartyDisbanded(SyncMessage.PartyDisbanded msg) {
-        if (msg.originServer().equals(platform.serverId())) return;
+    /** Applies a remote party disband and returns the UUIDs of former party members. */
+    public Set<UUID> applyRemotePartyDisbanded(SyncMessage.PartyDisbanded msg) {
+        if (msg.originServer().equals(platform.serverId())) return Set.of();
+        Set<UUID> formerMembers;
         synchronized (partyLock) {
             Party removed = removePartyLocked(msg.partyId());
-            if (removed != null) {
-                // Cleaned up via removePartyLocked
-            }
+            formerMembers = removed != null ? Set.copyOf(removed.members().keySet()) : Set.of();
+            mutationSequence.incrementAndGet();
         }
+        synchronized (persistenceLockFor(msg.partyId())) {
+            PersistedState prev = persistedStateByParty.get(msg.partyId());
+            long version = prev != null ? prev.lastVersion() : 0L;
+            persistedStateByParty.put(msg.partyId(),
+                    new PersistedState(version, Long.MAX_VALUE, true, System.currentTimeMillis()));
+        }
+        return formerMembers;
     }
 
     public void applyRemotePartyInvite(SyncMessage.PartyInviteSent msg) {
         if (msg.originServer().equals(platform.serverId())) return;
         PartyInvite invite = new PartyInvite(
                 msg.partyId(), msg.inviterUuid(), msg.inviterName(), msg.targetUuid(), msg.expiresAtMillis());
-        invitesByTarget.computeIfAbsent(msg.targetUuid(), ignored -> new ConcurrentHashMap<>())
-                .put(msg.partyId(), invite);
+        inviteStore.put(msg.targetUuid(), msg.partyId(), invite);
     }
 
     public void purgeExpiredInvites() {
         long now = System.currentTimeMillis();
-        invitesByTarget.forEach((uuid, map) -> {
-            map.values().removeIf(i -> i.isExpired(now) || !partiesById.containsKey(i.partyId()));
-            if (map.isEmpty()) {
-                invitesByTarget.remove(uuid, map);
-            }
+        inviteStore.purgeExpired(
+                i -> i.isExpired(now),
+                i -> partiesById.containsKey(i.partyId()));
+        persistedStateByParty.entrySet().removeIf(entry -> {
+            PersistedState st = entry.getValue();
+            return (st.disbanded() || !partiesById.containsKey(entry.getKey()))
+                    && (now - st.updatedAtMillis()) >= TOMBSTONE_RETENTION_MS;
         });
     }
 
@@ -653,23 +764,70 @@ public final class PartyService {
         return members.getFirst().uuid();
     }
 
-    private void broadcastPartyUpdated(Party party) {
+    private void broadcastPartyUpdated(Party party, long version, boolean metadataOnly) {
         Storage storage = storageSupplier != null ? storageSupplier.get() : null;
-        if (storage != null) {
-            storage.saveParty(party);
-        }
-        if (configSupplier.get().proxySyncEnabled() && messenger.isEnabled()) {
-            messenger.send(new SyncMessage.PartyUpdated(platform.serverId(), party));
+        boolean proxyEnabled = configSupplier.get().proxySyncEnabled() && messenger.isEnabled();
+        synchronized (persistenceLockFor(party.id())) {
+            PersistedState prev = persistedStateByParty.get(party.id());
+            if (prev != null && prev.disbanded()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (prev != null && version <= prev.lastVersion()) {
+                if (metadataOnly || version <= prev.lastFullVersion()) {
+                    return;
+                }
+                // A newer metadataOnly update ran ahead of this full member write; persist the latest live snapshot
+                Party latest = partiesById.get(party.id());
+                if (latest == null) {
+                    return;
+                }
+                if (storage != null) {
+                    storage.saveParty(latest);
+                }
+                persistedStateByParty.put(party.id(),
+                        new PersistedState(prev.lastVersion(), prev.lastVersion(), false, now));
+                if (proxyEnabled) {
+                    messenger.send(new SyncMessage.PartyUpdated(platform.serverId(), latest));
+                }
+                return;
+            }
+
+            boolean canUseMetadataOnly = metadataOnly
+                    && prev != null
+                    && prev.lastFullVersion() == prev.lastVersion();
+            if (storage != null) {
+                if (canUseMetadataOnly) {
+                    storage.savePartyMetadata(party);
+                } else {
+                    storage.saveParty(party);
+                }
+            }
+            long nextFullVersion = canUseMetadataOnly ? prev.lastFullVersion() : version;
+            persistedStateByParty.put(party.id(), new PersistedState(version, nextFullVersion, false, now));
+            if (proxyEnabled) {
+                messenger.send(new SyncMessage.PartyUpdated(platform.serverId(), party));
+            }
         }
     }
 
-    private void broadcastPartyDisbanded(UUID partyId, UUID actorUuid) {
+    private void broadcastPartyDisbanded(UUID partyId, UUID actorUuid, long version) {
         Storage storage = storageSupplier != null ? storageSupplier.get() : null;
-        if (storage != null) {
-            storage.deleteParty(partyId);
-        }
-        if (configSupplier.get().proxySyncEnabled() && messenger.isEnabled()) {
-            messenger.send(new SyncMessage.PartyDisbanded(platform.serverId(), partyId, actorUuid));
+        boolean proxyEnabled = configSupplier.get().proxySyncEnabled() && messenger.isEnabled();
+        synchronized (persistenceLockFor(partyId)) {
+            PersistedState prev = persistedStateByParty.get(partyId);
+            if (prev != null && prev.disbanded()) {
+                return;
+            }
+            if (storage != null) {
+                storage.deleteParty(partyId);
+            }
+            long effectiveVersion = prev != null ? Math.max(version, prev.lastVersion()) : version;
+            persistedStateByParty.put(partyId,
+                    new PersistedState(effectiveVersion, Long.MAX_VALUE, true, System.currentTimeMillis()));
+            if (proxyEnabled) {
+                messenger.send(new SyncMessage.PartyDisbanded(platform.serverId(), partyId, actorUuid));
+            }
         }
     }
 

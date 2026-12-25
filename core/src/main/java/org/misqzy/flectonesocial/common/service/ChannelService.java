@@ -11,12 +11,14 @@ import org.misqzy.flectonesocial.common.network.SyncMessage;
 import org.misqzy.flectonesocial.common.platform.Platform;
 import org.misqzy.flectonesocial.common.storage.Storage;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
@@ -82,10 +84,21 @@ public final class ChannelService {
     private volatile SocialEventListener eventListener = SocialEventListener.NOOP;
     private volatile BiConsumer<String, String> onChannelRenamed = (oldName, newName) -> {};
 
+    private static final int LOCK_STRIPES = 64;
+
     private final Map<String, CustomChannel> channelsByName = new ConcurrentHashMap<>();
-    private final Map<UUID, Map<String, ChannelInvite>> invitesByTarget = new ConcurrentHashMap<>();
-    private final Map<String, Object> channelLocks = new ConcurrentHashMap<>();
+    private final Map<UUID, Set<String>> channelsByPlayer = new ConcurrentHashMap<>();
+    private final ExpiringInviteStore<String, ChannelInvite> inviteStore = new ExpiringInviteStore<>();
+    private final Object[] channelLocks = createLockStripes();
     private final Object createOwnerLock = new Object();
+
+    private static Object[] createLockStripes() {
+        Object[] locks = new Object[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
 
     public ChannelService(Platform platform, NetworkMessenger messenger,
                           Supplier<Storage> storageSupplier, Supplier<SocialFeatureConfig> configSupplier) {
@@ -109,9 +122,20 @@ public final class ChannelService {
 
     public void loadAllFromStorage() {
         List<CustomChannel> all = storageSupplier.get().loadAllChannels();
-        channelsByName.clear();
+        Map<String, CustomChannel> freshChannels = new LinkedHashMap<>(all.size());
+        Map<UUID, Set<String>> freshByPlayer = new LinkedHashMap<>();
         for (CustomChannel channel : all) {
-            channelsByName.put(channel.normalizedName(), channel);
+            String key = channel.normalizedName();
+            freshChannels.put(key, channel);
+            for (UUID member : channel.members().keySet()) {
+                freshByPlayer.computeIfAbsent(member, ignored -> ConcurrentHashMap.newKeySet()).add(key);
+            }
+        }
+        synchronized (createOwnerLock) {
+            channelsByName.putAll(freshChannels);
+            channelsByName.keySet().retainAll(freshChannels.keySet());
+            channelsByPlayer.putAll(freshByPlayer);
+            channelsByPlayer.keySet().retainAll(freshByPlayer.keySet());
         }
     }
 
@@ -129,12 +153,14 @@ public final class ChannelService {
     public Optional<CustomChannel> refreshChannel(String name) {
         String key = normalize(name);
         if (key == null) return Optional.empty();
-        Optional<CustomChannel> loaded = storageSupplier.get().loadChannelByName(key);
-        loaded.ifPresentOrElse(
-                c -> channelsByName.put(c.normalizedName(), c),
-                () -> channelsByName.remove(key)
-        );
-        return loaded;
+        synchronized (lockFor(key)) {
+            Optional<CustomChannel> loaded = storageSupplier.get().loadChannelByName(key);
+            loaded.ifPresentOrElse(
+                    c -> putChannelIndexed(c.normalizedName(), c, channelsByName.get(c.normalizedName())),
+                    () -> removeChannelIndexed(key)
+            );
+            return loaded;
+        }
     }
 
     public Collection<CustomChannel> getAllChannels() {
@@ -142,9 +168,17 @@ public final class ChannelService {
     }
 
     public List<CustomChannel> getChannelsOf(UUID playerUuid) {
-        return channelsByName.values().stream()
-                .filter(c -> c.isMember(playerUuid))
-                .toList();
+        if (playerUuid == null) return List.of();
+        Set<String> keys = channelsByPlayer.get(playerUuid);
+        if (keys == null || keys.isEmpty()) return List.of();
+        List<CustomChannel> result = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            CustomChannel ch = channelsByName.get(key);
+            if (ch != null && ch.isMember(playerUuid)) {
+                result.add(ch);
+            }
+        }
+        return result;
     }
 
     public List<CustomChannel> getPublicChannels() {
@@ -154,21 +188,18 @@ public final class ChannelService {
     }
 
     public List<CustomChannel> getModeratedChannelsOf(UUID playerUuid) {
-        return channelsByName.values().stream()
+        return getChannelsOf(playerUuid).stream()
                 .filter(c -> c.member(playerUuid).map(m -> m.role().canModerate()).orElse(false))
                 .toList();
     }
 
     public List<ChannelInvite> getInvitesFor(UUID targetUuid) {
         long now = System.currentTimeMillis();
-        Map<String, ChannelInvite> map = invitesByTarget.get(targetUuid);
-        if (map == null) return List.of();
-        map.values().removeIf(i -> i.isExpired(now) || !channelsByName.containsKey(i.channelName().toLowerCase(Locale.ROOT)));
-        if (map.isEmpty()) {
-            invitesByTarget.remove(targetUuid, map);
-            return List.of();
-        }
-        return List.copyOf(map.values());
+        return inviteStore.getAllValid(
+                targetUuid,
+                now,
+                i -> i.isExpired(now),
+                i -> channelsByName.containsKey(i.channelName().toLowerCase(Locale.ROOT)));
     }
 
     public ChannelResult createChannel(UUID ownerUuid, String ownerName, String rawName, String rawTag,
@@ -199,23 +230,28 @@ public final class ChannelService {
 
         CustomChannel created;
         synchronized (createOwnerLock) {
-            if (channelsByName.containsKey(key) || storageSupplier.get().loadChannelByName(key).isPresent()) {
-                return ChannelResult.of(Status.ALREADY_EXISTS);
-            }
-            long ownedCount = channelsByName.values().stream().filter(c -> c.isOwner(ownerUuid)).count();
-            if (maxOwned > 0 && ownedCount >= maxOwned) {
-                return ChannelResult.of(Status.MAX_CHANNELS_OWNED);
-            }
+            synchronized (lockFor(key)) {
+                if (channelsByName.containsKey(key) || storageSupplier.get().loadChannelByName(key).isPresent()) {
+                    return ChannelResult.of(Status.ALREADY_EXISTS);
+                }
+                long ownedCount = channelsByName.values().stream().filter(c -> c.isOwner(ownerUuid)).count();
+                if (maxOwned > 0 && ownedCount >= maxOwned) {
+                    return ChannelResult.of(Status.MAX_CHANNELS_OWNED);
+                }
 
-            long now = System.currentTimeMillis();
-            UUID id = UUID.randomUUID();
-            Map<UUID, ChannelMember> members = new LinkedHashMap<>();
-            members.put(ownerUuid, new ChannelMember(ownerUuid, ownerName, ChannelRole.OWNER, false, now));
-            created = new CustomChannel(id, name, tag, ownerUuid, passwordHash, isPublic, now, members);
-            if (!storageSupplier.get().saveChannel(created)) {
-                return ChannelResult.of(Status.STORAGE_ERROR);
+                long now = System.currentTimeMillis();
+                UUID id = UUID.randomUUID();
+                Map<UUID, ChannelMember> members = new LinkedHashMap<>();
+                members.put(ownerUuid, new ChannelMember(ownerUuid, ownerName, ChannelRole.OWNER, false, now));
+                created = new CustomChannel(id, name, tag, ownerUuid, passwordHash, isPublic, now, members);
+                if (!storageSupplier.get().saveChannel(created)) {
+                    if (storageSupplier.get().loadChannelByName(key).isPresent()) {
+                        return ChannelResult.of(Status.ALREADY_EXISTS);
+                    }
+                    return ChannelResult.of(Status.STORAGE_ERROR);
+                }
+                putChannelIndexed(key, created, null);
             }
-            channelsByName.put(key, created);
         }
 
         broadcastInvalidated(key, false);
@@ -270,10 +306,10 @@ public final class ChannelService {
 
             // Consume invite only after member has been persisted successfully
             if (hasValidInvite) {
-                consumeInvite(playerUuid, key);
+                inviteStore.remove(playerUuid, key);
             }
             updated = existing.withMember(member);
-            channelsByName.put(key, updated);
+            putChannelIndexed(key, updated, existing);
         }
 
         broadcastInvalidated(key, false);
@@ -295,7 +331,7 @@ public final class ChannelService {
                 return ChannelResult.of(Status.STORAGE_ERROR);
             }
             updated = existing.withoutMember(playerUuid);
-            channelsByName.put(key, updated);
+            putChannelIndexed(key, updated, existing);
         }
 
         broadcastInvalidated(key, false);
@@ -315,8 +351,7 @@ public final class ChannelService {
             if (!storageSupplier.get().deleteChannel(existing.id())) {
                 return ChannelResult.of(Status.STORAGE_ERROR);
             }
-            channelsByName.remove(key);
-            channelLocks.remove(key);
+            removeChannelIndexed(key);
             deleted = existing;
         }
 
@@ -343,7 +378,7 @@ public final class ChannelService {
                 return ChannelResult.of(Status.STORAGE_ERROR);
             }
             updated = existing.withoutMember(targetUuid);
-            channelsByName.put(key, updated);
+            putChannelIndexed(key, updated, existing);
         }
 
         broadcastInvalidated(key, false);
@@ -377,37 +412,44 @@ public final class ChannelService {
 
         CustomChannel updated;
         String previousName;
+        int oldStripe = stripeIndex(oldKey);
+        int newStripe = stripeIndex(newKey);
+        Object firstStripeLock = channelLocks[Math.min(oldStripe, newStripe)];
+        Object secondStripeLock = channelLocks[Math.max(oldStripe, newStripe)];
         synchronized (createOwnerLock) {
-            CustomChannel existing = channelsByName.get(oldKey);
-            if (existing == null) return ChannelResult.of(Status.NOT_FOUND);
-            if (!existing.isOwner(actorUuid)) return ChannelResult.of(Status.NO_PERMISSION);
+            synchronized (firstStripeLock) {
+                synchronized (secondStripeLock) {
+                    CustomChannel existing = channelsByName.get(oldKey);
+                    if (existing == null) return ChannelResult.of(Status.NOT_FOUND);
+                    if (!existing.isOwner(actorUuid)) return ChannelResult.of(Status.NO_PERMISSION);
 
-            if (!newKey.equals(oldKey)
-                    && (channelsByName.containsKey(newKey) || storageSupplier.get().loadChannelByName(newKey).isPresent())) {
-                return ChannelResult.of(Status.ALREADY_EXISTS);
-            }
+                    if (!newKey.equals(oldKey)
+                            && (channelsByName.containsKey(newKey) || storageSupplier.get().loadChannelByName(newKey).isPresent())) {
+                        return ChannelResult.of(Status.ALREADY_EXISTS);
+                    }
 
-            String resolvedTag;
-            if (explicitTag != null) {
-                resolvedTag = explicitTag;
-            } else if (existing.tag().equals(existing.name())) {
-                resolvedTag = newName.length() > maxTagLen ? newName.substring(0, maxTagLen) : newName;
-            } else {
-                resolvedTag = existing.tag();
-            }
+                    String resolvedTag;
+                    if (explicitTag != null) {
+                        resolvedTag = explicitTag;
+                    } else if (existing.tag().equals(existing.name())) {
+                        resolvedTag = newName.length() > maxTagLen ? newName.substring(0, maxTagLen) : newName;
+                    } else {
+                        resolvedTag = existing.tag();
+                    }
 
-            previousName = existing.name();
-            updated = existing.withNameAndTag(newName, resolvedTag);
-            if (!storageSupplier.get().saveChannel(updated)) {
-                return ChannelResult.of(Status.STORAGE_ERROR);
+                    previousName = existing.name();
+                    updated = existing.withNameAndTag(newName, resolvedTag);
+                    if (!storageSupplier.get().saveChannelMetadata(updated)) {
+                        return ChannelResult.of(Status.STORAGE_ERROR);
+                    }
+                    if (!newKey.equals(oldKey)) {
+                        removeChannelIndexed(oldKey);
+                        migrateInvites(oldKey, newKey, updated.name());
+                    }
+                    putChannelIndexed(newKey, updated, newKey.equals(oldKey) ? existing : null);
+                    storageSupplier.get().renameActiveChannel(oldKey, updated.name());
+                }
             }
-            if (!newKey.equals(oldKey)) {
-                channelsByName.remove(oldKey);
-                channelLocks.remove(oldKey);
-                migrateInvites(oldKey, newKey, updated.name());
-            }
-            channelsByName.put(newKey, updated);
-            storageSupplier.get().renameActiveChannel(oldKey, updated.name());
         }
 
         onChannelRenamed.accept(previousName, updated.name());
@@ -431,7 +473,7 @@ public final class ChannelService {
             if (!existing.isOwner(actorUuid)) return ChannelResult.of(Status.NO_PERMISSION);
 
             updated = existing.withPasswordHash(hashed);
-            if (!storageSupplier.get().saveChannel(updated)) {
+            if (!storageSupplier.get().saveChannelMetadata(updated)) {
                 return ChannelResult.of(Status.STORAGE_ERROR);
             }
             channelsByName.put(key, updated);
@@ -463,7 +505,7 @@ public final class ChannelService {
 
             long expiresAt = System.currentTimeMillis() + Math.max(10L, cfg.channelInviteExpireSeconds()) * 1_000L;
             invite = new ChannelInvite(channel.id(), channel.name(), actorUuid, actorName, targetUuid, expiresAt);
-            invitesByTarget.computeIfAbsent(targetUuid, ignored -> new ConcurrentHashMap<>()).put(key, invite);
+            inviteStore.put(targetUuid, key, invite);
         }
 
         if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
@@ -512,7 +554,7 @@ public final class ChannelService {
             if (!existing.isOwner(actorUuid)) return ChannelResult.of(Status.NO_PERMISSION);
 
             updated = existing.withPublic(!existing.isPublic());
-            if (!storageSupplier.get().saveChannel(updated)) {
+            if (!storageSupplier.get().saveChannelMetadata(updated)) {
                 return ChannelResult.of(Status.STORAGE_ERROR);
             }
             channelsByName.put(key, updated);
@@ -555,18 +597,28 @@ public final class ChannelService {
         String key = normalize(channelName);
         if (key == null) return ChannelResult.of(Status.NOT_FOUND);
 
-        CustomChannel updated;
-        synchronized (lockFor(key)) {
-            CustomChannel existing = channelsByName.get(key);
-            if (existing == null) return ChannelResult.of(Status.NOT_FOUND);
-            if (!existing.isOwner(actorUuid)) return ChannelResult.of(Status.NO_PERMISSION);
-            if (!existing.isMember(newOwnerUuid)) return ChannelResult.of(Status.NOT_MEMBER);
+        SocialFeatureConfig cfg = configSupplier.get();
+        int maxOwned = limitResolver.maxChannelsOwned(newOwnerUuid, cfg.maxChannelsPerPlayer());
 
-            updated = existing.withOwner(newOwnerUuid);
-            if (!storageSupplier.get().saveChannel(updated)) {
-                return ChannelResult.of(Status.STORAGE_ERROR);
+        CustomChannel updated;
+        synchronized (createOwnerLock) {
+            synchronized (lockFor(key)) {
+                CustomChannel existing = channelsByName.get(key);
+                if (existing == null) return ChannelResult.of(Status.NOT_FOUND);
+                if (!existing.isOwner(actorUuid)) return ChannelResult.of(Status.NO_PERMISSION);
+                if (!existing.isMember(newOwnerUuid)) return ChannelResult.of(Status.NOT_MEMBER);
+
+                long targetOwned = channelsByName.values().stream().filter(c -> c.isOwner(newOwnerUuid)).count();
+                if (maxOwned > 0 && targetOwned >= maxOwned) {
+                    return ChannelResult.of(Status.MAX_CHANNELS_OWNED);
+                }
+
+                updated = existing.withOwner(newOwnerUuid);
+                if (!storageSupplier.get().saveChannel(updated)) {
+                    return ChannelResult.of(Status.STORAGE_ERROR);
+                }
+                channelsByName.put(key, updated);
             }
-            channelsByName.put(key, updated);
         }
 
         broadcastInvalidated(key, false);
@@ -580,46 +632,27 @@ public final class ChannelService {
         ChannelInvite invite = new ChannelInvite(
                 msg.channelId(), msg.channelName(), msg.inviterUuid(), msg.inviterName(),
                 msg.targetUuid(), msg.expiresAtMillis());
-        invitesByTarget.computeIfAbsent(msg.targetUuid(), ignored -> new ConcurrentHashMap<>()).put(key, invite);
+        inviteStore.put(msg.targetUuid(), key, invite);
     }
 
     public void purgeExpiredInvites() {
         long now = System.currentTimeMillis();
-        invitesByTarget.forEach((uuid, map) -> {
-            map.values().removeIf(i -> i.isExpired(now) || !channelsByName.containsKey(i.channelName().toLowerCase(Locale.ROOT)));
-            if (map.isEmpty()) {
-                invitesByTarget.remove(uuid, map);
-            }
-        });
+        inviteStore.purgeExpired(
+                i -> i.isExpired(now),
+                i -> channelsByName.containsKey(i.channelName().toLowerCase(Locale.ROOT)));
     }
 
     private boolean hasValidInvite(UUID targetUuid, String normalizedChannel, long nowMillis) {
-        Map<String, ChannelInvite> map = invitesByTarget.get(targetUuid);
-        if (map == null) return false;
-        ChannelInvite inv = map.get(normalizedChannel);
-        if (inv == null) return false;
-        if (inv.isExpired(nowMillis)) {
-            map.remove(normalizedChannel, inv);
-            return false;
-        }
-        return true;
-    }
-
-    private void consumeInvite(UUID targetUuid, String normalizedChannel) {
-        Map<String, ChannelInvite> map = invitesByTarget.get(targetUuid);
-        if (map == null) return;
-        map.remove(normalizedChannel);
-        if (map.isEmpty()) {
-            invitesByTarget.remove(targetUuid, map);
-        }
+        return inviteStore.getValid(targetUuid, normalizedChannel, nowMillis, i -> i.isExpired(nowMillis)) != null;
     }
 
     public void applyRemoteChannelInvalidated(SyncMessage.ChannelInvalidated msg) {
         if (msg.originServer().equals(platform.serverId())) return;
         String key = msg.normalizedChannelName();
         if (msg.deleted()) {
-            channelsByName.remove(key);
-            channelLocks.remove(key);
+            synchronized (lockFor(key)) {
+                removeChannelIndexed(key);
+            }
             return;
         }
         refreshChannel(key);
@@ -630,8 +663,9 @@ public final class ChannelService {
         String oldKey = normalize(msg.oldNormalizedName());
         String newKey = normalize(msg.newName());
         if (oldKey != null && !oldKey.equals(newKey)) {
-            channelsByName.remove(oldKey);
-            channelLocks.remove(oldKey);
+            synchronized (lockFor(oldKey)) {
+                removeChannelIndexed(oldKey);
+            }
             if (newKey != null) {
                 migrateInvites(oldKey, newKey, msg.newName());
             }
@@ -642,18 +676,51 @@ public final class ChannelService {
     }
 
     private void migrateInvites(String oldKey, String newKey, String newChannelName) {
-        invitesByTarget.forEach((target, map) -> {
-            ChannelInvite oldInvite = map.remove(oldKey);
-            if (oldInvite != null) {
-                map.put(newKey, new ChannelInvite(
-                        oldInvite.channelId(), newChannelName, oldInvite.inviterUuid(),
-                        oldInvite.inviterName(), oldInvite.targetUuid(), oldInvite.expiresAtMillis()));
+        inviteStore.migrateKey(oldKey, newKey, oldInvite -> new ChannelInvite(
+                oldInvite.channelId(), newChannelName, oldInvite.inviterUuid(),
+                oldInvite.inviterName(), oldInvite.targetUuid(), oldInvite.expiresAtMillis()));
+    }
+
+    private void putChannelIndexed(String key, CustomChannel channel, CustomChannel previous) {
+        channelsByName.put(key, channel);
+        if (previous != null) {
+            for (UUID oldMember : previous.members().keySet()) {
+                if (!channel.isMember(oldMember)) {
+                    removePlayerChannelIndex(oldMember, key);
+                }
             }
+        }
+        for (UUID member : channel.members().keySet()) {
+            channelsByPlayer.compute(member, (ignored, set) -> {
+                Set<String> target = set != null ? set : ConcurrentHashMap.newKeySet();
+                target.add(key);
+                return target;
+            });
+        }
+    }
+
+    private void removeChannelIndexed(String key) {
+        CustomChannel removed = channelsByName.remove(key);
+        if (removed != null) {
+            for (UUID member : removed.members().keySet()) {
+                removePlayerChannelIndex(member, key);
+            }
+        }
+    }
+
+    private void removePlayerChannelIndex(UUID playerUuid, String key) {
+        channelsByPlayer.computeIfPresent(playerUuid, (ignored, set) -> {
+            set.remove(key);
+            return set.isEmpty() ? null : set;
         });
     }
 
+    private int stripeIndex(String normalizedName) {
+        return Math.floorMod(normalizedName.hashCode(), LOCK_STRIPES);
+    }
+
     private Object lockFor(String normalizedName) {
-        return channelLocks.computeIfAbsent(normalizedName, ignored -> new Object());
+        return channelLocks[stripeIndex(normalizedName)];
     }
 
     private static String normalize(String name) {

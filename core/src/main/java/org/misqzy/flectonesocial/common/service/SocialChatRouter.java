@@ -36,6 +36,15 @@ public final class SocialChatRouter {
      * native chat (e.g. {@code global} or {@code local} via {@code /chatsetting}).
      */
     public Optional<RouteDecision> resolveTriggerOnly(String rawMessage) {
+        return resolveTriggerOnly(null, rawMessage);
+    }
+
+    /**
+     * Resolves explicit prefix triggers for {@code senderUuid}. Channel triggers ({@code #<name> <msg>})
+     * only match when the channel name immediately follows the trigger (no leading whitespace) and,
+     * when {@code senderUuid != null}, the sender is actually a member of that channel.
+     */
+    public Optional<RouteDecision> resolveTriggerOnly(UUID senderUuid, String rawMessage) {
         if (rawMessage == null || rawMessage.isBlank()) return Optional.empty();
         SocialFeatureConfig cfg = configSupplier.get();
 
@@ -56,15 +65,20 @@ public final class SocialChatRouter {
         }
 
         String channelTrigger = cfg.channelChatTrigger();
-        if (cfg.channelsEnabled() && isNonEmpty(channelTrigger) && rawMessage.startsWith(channelTrigger)) {
-            String rest = rawMessage.substring(channelTrigger.length()).trim();
+        if (cfg.channelsEnabled() && isNonEmpty(channelTrigger)
+                && rawMessage.startsWith(channelTrigger)
+                && rawMessage.length() > channelTrigger.length()
+                && !Character.isWhitespace(rawMessage.charAt(channelTrigger.length()))) {
+            String rest = rawMessage.substring(channelTrigger.length());
             int spaceIdx = rest.indexOf(' ');
             if (spaceIdx > 0) {
                 String maybeChannel = rest.substring(0, spaceIdx).trim();
                 String body = rest.substring(spaceIdx + 1).trim();
-                // Only hijack #<word> messages if <word> actually matches an existing channel
+                // Only hijack #<word> messages if <word> matches a channel the sender actually belongs to
                 if (!maybeChannel.isEmpty() && !body.isEmpty()
-                        && (channelService == null || channelService.getChannel(maybeChannel).isPresent())) {
+                        && (channelService == null || channelService.getChannel(maybeChannel)
+                                .filter(ch -> senderUuid == null || ch.isMember(senderUuid))
+                                .isPresent())) {
                     return Optional.of(new RouteDecision(ChatMode.CHANNEL, maybeChannel, body));
                 }
             }
@@ -77,7 +91,7 @@ public final class SocialChatRouter {
         if (rawMessage == null || rawMessage.isBlank()) return Optional.empty();
 
         // 1. Explicit prefix triggers take precedence over toggled chat mode
-        Optional<RouteDecision> triggerDecision = resolveTriggerOnly(rawMessage);
+        Optional<RouteDecision> triggerDecision = resolveTriggerOnly(senderUuid, rawMessage);
         if (triggerDecision.isPresent()) {
             return triggerDecision;
         }

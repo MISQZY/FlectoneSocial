@@ -15,6 +15,7 @@ import org.misqzy.flectonesocial.common.platform.Scheduler;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 import java.util.logging.Logger;
 
@@ -276,6 +277,12 @@ class SocialServicesTest {
         core.friends().sendRequest(alice, "Alice", bob, "Bob");
         assertEquals(1, core.friends().getOutgoingRequests(alice).size());
         assertEquals(1, core.friends().getIncomingRequests(bob).size());
+
+        // Cancelling outgoing request removes it from both sender & target caches and storage
+        assertEquals(FriendService.ActionStatus.SUCCESS, core.friends().cancelRequest(alice, bob).status());
+        assertTrue(core.friends().getOutgoingRequests(alice).isEmpty());
+        assertTrue(core.friends().getIncomingRequests(bob).isEmpty());
+        assertEquals(FriendService.ActionStatus.REQUEST_NOT_FOUND, core.friends().cancelRequest(alice, bob).status());
     }
 
     @Test
@@ -453,5 +460,108 @@ class SocialServicesTest {
         core.friends().applyRemoteFriendRequestDenied(
                 new org.misqzy.flectonesocial.common.network.SyncMessage.FriendRequestDenied("srv-other", alice, bob));
         assertTrue(core.friends().getCachedOutgoingRequests(alice).isEmpty());
+    }
+
+    @Test
+    void channelMembershipIndexTracksCreateJoinLeaveKickRenameAndDelete() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+
+        core.channels().createChannel(alice, "Alice", "Alpha", "ALP", null, true);
+        core.channels().joinChannel(bob, "Bob", "Alpha", null, false);
+        assertEquals(1, core.channels().getChannelsOf(alice).size());
+        assertEquals(1, core.channels().getChannelsOf(bob).size());
+
+        core.channels().renameChannel(alice, "Alpha", "Beta", "BTA");
+        assertEquals(List.of("Beta"), core.channels().getChannelsOf(bob).stream()
+                .map(org.misqzy.flectonesocial.common.domain.CustomChannel::name).toList());
+
+        core.channels().kickMember(alice, "Beta", bob);
+        assertTrue(core.channels().getChannelsOf(bob).isEmpty());
+        assertEquals(1, core.channels().getChannelsOf(alice).size());
+
+        core.channels().deleteChannel(alice, "Beta", false);
+        assertTrue(core.channels().getChannelsOf(alice).isEmpty());
+    }
+
+    @Test
+    void remotePartyDiffReturnsRemovedMembersOnUpdateAndDisband() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+
+        var created = core.parties().createParty(alice, "Alice", "Squad").party();
+        core.parties().invite(alice, "Alice", bob, "Bob");
+        var withBob = core.parties().acceptInvite(bob, "Bob", alice).party();
+
+        var withoutBob = withBob.withoutMember(bob);
+        var removed = core.parties().applyRemotePartyUpdated(
+                new org.misqzy.flectonesocial.common.network.SyncMessage.PartyUpdated("srv-other", withoutBob));
+        assertEquals(java.util.Set.of(bob), removed);
+
+        var disbandedMembers = core.parties().applyRemotePartyDisbanded(
+                new org.misqzy.flectonesocial.common.network.SyncMessage.PartyDisbanded("srv-other", created.id(), alice));
+        assertEquals(java.util.Set.of(alice), disbandedMembers);
+    }
+
+    @Test
+    void transferOwnerEnforcesMaxChannelsOwnedLimit() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        core.setLimitResolver(new LimitResolver() {
+            @Override public int maxFriends(UUID u, int d) { return d; }
+            @Override public int maxPartySize(UUID u, int d) { return d; }
+            @Override public int maxChannelsOwned(UUID u, int d) { return u.equals(bob) ? 1 : d; }
+        });
+
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().createChannel(bob, "Bob", "BobRoom", "BOB", null, true).status());
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().createChannel(alice, "Alice", "AliceRoom", "ALC", null, true).status());
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().joinChannel(bob, "Bob", "AliceRoom", null, false).status());
+
+        assertEquals(ChannelService.Status.MAX_CHANNELS_OWNED,
+                core.channels().transferOwner(alice, "AliceRoom", bob).status());
+    }
+
+    @Test
+    void syncPlayerPartyFromStorageDoesNotDisbandPartyWhenOnlyOneMemberLeft() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+
+        var created = core.parties().createParty(alice, "Alice", "Squad").party();
+        core.parties().invite(alice, "Alice", bob, "Bob");
+        var withBob = core.parties().acceptInvite(bob, "Bob", alice).party();
+
+        // Simulate Bob leaving on another server (SQL updated without Bob, local cache still has Alice & Bob)
+        core.storage().saveParty(withBob.withoutMember(bob));
+
+        core.parties().syncPlayerPartyFromStorage(bob);
+
+        assertTrue(core.parties().getPartyOf(bob).isEmpty());
+        assertTrue(core.parties().getPartyOf(alice).isPresent());
+        assertEquals(1, core.parties().getPartyOf(alice).orElseThrow().size());
+    }
+
+    @Test
+    void reverseFriendRequestAutoAcceptsEvenWhenRequesterHasRequestsDisabled() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+
+        // Bob disables incoming friend requests, then invites Alice
+        core.friends().updateSettings(core.friends().getSettings(bob, "Bob").withFriendRequestsEnabled(false));
+        assertEquals(FriendService.ActionStatus.SUCCESS,
+                core.friends().sendRequest(bob, "Bob", alice, "Alice").status());
+
+        // Alice sending /friend add Bob must auto-accept Bob's pending request
+        assertEquals(FriendService.ActionStatus.AUTO_ACCEPTED,
+                core.friends().sendRequest(alice, "Alice", bob, "Bob").status());
+        assertTrue(core.friends().areFriends(alice, bob));
     }
 }
