@@ -23,7 +23,8 @@ public sealed interface SyncMessage permits
         SyncMessage.ChannelInvalidated,
         SyncMessage.ChannelRenamed,
         SyncMessage.ChannelInviteSent,
-        SyncMessage.ChannelChat {
+        SyncMessage.ChannelChat,
+        SyncMessage.VoiceState {
 
     enum PartyNoticeKind {
         JOINED,
@@ -74,4 +75,6 @@ public sealed interface SyncMessage permits
     record ChannelInviteSent(String originServer, UUID channelId, String channelName, UUID inviterUuid, String inviterName, UUID targetUuid, long expiresAtMillis) implements SyncMessage {}
 
     record ChannelChat(String originServer, String channelName, String channelTag, UUID senderUuid, String senderName, String message) implements SyncMessage {}
+
+    record VoiceState(String originServer, UUID playerUuid, UUID groupId, boolean party, boolean active) implements SyncMessage {}
 }

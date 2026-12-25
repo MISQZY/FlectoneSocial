@@ -31,6 +31,12 @@ public final class StorageFactory {
         String prefix = (config != null && config.sqlSettings() != null)
                 ? config.sqlSettings().tablePrefix()
                 : "fs_";
+        if (!TableNames.isValidPrefix(prefix)) {
+            if (logger != null) {
+                logger.warning("Invalid table-prefix '" + prefix + "' for H2 fallback; falling back to 'fs_'.");
+            }
+            prefix = "fs_";
+        }
         return new H2Storage(logger, dataFolder, fileName, prefix, BuildVersion.VERSION, driverProvider);
     }
 

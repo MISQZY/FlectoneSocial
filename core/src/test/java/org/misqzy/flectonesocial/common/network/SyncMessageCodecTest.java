@@ -42,7 +42,9 @@ class SyncMessageCodecTest {
                 new SyncMessage.ChannelInvalidated("srv-1", "trade", false),
                 new SyncMessage.ChannelRenamed("srv-1", "trade", "Market", "MKT"),
                 new SyncMessage.ChannelInviteSent("srv-1", id, "Secret", a, "Alice", b, 66666L),
-                new SyncMessage.ChannelChat("srv-1", "Trade", "TRD", a, "Alice", "WTB beacon")
+                new SyncMessage.ChannelChat("srv-1", "Trade", "TRD", a, "Alice", "WTB beacon"),
+                new SyncMessage.VoiceState("srv-1", a, id, true, true),
+                new SyncMessage.VoiceState("srv-1", b, id, false, false)
         );
 
         for (SyncMessage original : all) {
@@ -78,5 +80,49 @@ class SyncMessageCodecTest {
     void ignoresForeignAddonPayloads() throws Exception {
         byte[] foreign = new byte[]{0, 5, 'O', 'T', 'H', 'E', 'R'};
         assertNull(SyncMessageCodec.decode(foreign));
+        // Non-writeUTF JSON/raw binary payloads must also return null instead of throwing EOF/UTFDataFormatException
+        byte[] json = "{\"type\":\"other-addon\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertNull(SyncMessageCodec.decode(json));
+        byte[] garbage = new byte[]{(byte) 0xFF, (byte) 0xFF, 0x01, 0x02, 0x03};
+        assertNull(SyncMessageCodec.decode(garbage));
+    }
+
+    @Test
+    void handlesUnknownEnumValuesWithoutIllegalArgumentException() throws Exception {
+        ByteArrayOutputStream noticeOut = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(noticeOut)) {
+            out.writeUTF(SyncMessageCodec.PACKET_HEADER);
+            out.writeByte(1);
+            out.writeUTF("srv-future");
+            out.writeByte(13); // TYPE_PARTY_NOTICE
+            out.writeLong(1L);
+            out.writeLong(2L);
+            out.writeUTF("FUTURE_KIND");
+            out.writeUTF("subject");
+            out.writeInt(0);
+        }
+        assertNull(SyncMessageCodec.decode(noticeOut.toByteArray()));
+
+        ByteArrayOutputStream partyOut = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(partyOut)) {
+            out.writeUTF(SyncMessageCodec.PACKET_HEADER);
+            out.writeByte(1);
+            out.writeUTF("srv-bad");
+            out.writeByte(6); // TYPE_PARTY_UPDATED
+            out.writeLong(1L);
+            out.writeLong(2L);
+            out.writeUTF("BadParty");
+            out.writeLong(3L);
+            out.writeLong(4L);
+            out.writeBoolean(false);
+            out.writeLong(100L);
+            out.writeInt(1);
+            out.writeLong(3L);
+            out.writeLong(4L);
+            out.writeUTF("Alice");
+            out.writeUTF("INVALID_ROLE");
+            out.writeLong(100L);
+        }
+        assertThrows(IOException.class, () -> SyncMessageCodec.decode(partyOut.toByteArray()));
     }
 }

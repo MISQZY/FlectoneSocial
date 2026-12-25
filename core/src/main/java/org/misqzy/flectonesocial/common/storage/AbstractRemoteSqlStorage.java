@@ -167,6 +167,21 @@ public abstract class AbstractRemoteSqlStorage extends BaseSqlStorage {
     }
 
     @Override
+    protected void ensureColumnIfMissing(Connection conn, String tableName, String columnName, String columnDefinition)
+            throws SQLException {
+        String checkSql = "SELECT 1 FROM information_schema.columns " +
+                "WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ? LIMIT 1";
+        try (PreparedStatement stmt = conn.prepareStatement(checkSql)) {
+            stmt.setString(1, tableName);
+            stmt.setString(2, columnName);
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (rs.next()) return;
+            }
+        }
+        executeUpdate(conn, "ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDefinition);
+    }
+
+    @Override
     protected void createIndexIfMissing(Connection conn, String tableName, String indexName, String columns)
             throws SQLException {
         String checkSql = "SELECT 1 FROM information_schema.statistics " +
@@ -195,10 +210,11 @@ public abstract class AbstractRemoteSqlStorage extends BaseSqlStorage {
     @Override
     protected String upsertSettingsSql() {
         return "INSERT INTO " + tables.settings() +
-                " (uuid, last_name, friend_requests, friend_notify, party_invites, chat_mode, active_channel) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE " +
-                "last_name = VALUES(last_name), friend_requests = VALUES(friend_requests), " +
-                "friend_notify = VALUES(friend_notify), party_invites = VALUES(party_invites), " +
+                " (uuid, last_name, last_name_lower, friend_requests, friend_notify, party_invites, auto_join_voice, chat_mode, active_channel) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE " +
+                "last_name = VALUES(last_name), last_name_lower = VALUES(last_name_lower), " +
+                "friend_requests = VALUES(friend_requests), friend_notify = VALUES(friend_notify), " +
+                "party_invites = VALUES(party_invites), auto_join_voice = VALUES(auto_join_voice), " +
                 "chat_mode = VALUES(chat_mode), active_channel = VALUES(active_channel)";
     }
 
@@ -209,15 +225,6 @@ public abstract class AbstractRemoteSqlStorage extends BaseSqlStorage {
                 "VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE " +
                 "sender_name = VALUES(sender_name), target_name = VALUES(target_name), " +
                 "created_at = VALUES(created_at), expires_at = VALUES(expires_at)";
-    }
-
-    @Override
-    protected String upsertChannelSql() {
-        return "INSERT INTO " + tables.channels() +
-                " (id, name, name_lower, tag, owner_uuid, password_hash, is_public, created_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE " +
-                "name = VALUES(name), name_lower = VALUES(name_lower), tag = VALUES(tag), " +
-                "owner_uuid = VALUES(owner_uuid), password_hash = VALUES(password_hash), is_public = VALUES(is_public)";
     }
 
     @Override

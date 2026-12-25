@@ -9,6 +9,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -22,6 +24,7 @@ import java.util.UUID;
 public final class SyncMessageCodec {
 
     public static final String PACKET_HEADER = "FSOCIAL_V1";
+    private static final byte[] PACKET_HEADER_UTF_BYTES = buildUtfHeaderBytes(PACKET_HEADER);
     private static final int PROTOCOL_VERSION = 1;
     static final int MAX_PARTY_MEMBERS = 4096;
 
@@ -40,6 +43,7 @@ public final class SyncMessageCodec {
     private static final byte TYPE_PARTY_NOTICE = 13;
     private static final byte TYPE_FRIEND_REQUEST_DENIED = 14;
     private static final byte TYPE_CHANNEL_RENAMED = 15;
+    private static final byte TYPE_VOICE_STATE = 16;
 
     private SyncMessageCodec() {}
 
@@ -152,6 +156,12 @@ public final class SyncMessageCodec {
             writeUuid(out, m.senderUuid());
             out.writeUTF(safe(m.senderName()));
             out.writeUTF(safe(m.message()));
+        } else if (message instanceof SyncMessage.VoiceState m) {
+            out.writeByte(TYPE_VOICE_STATE);
+            writeUuid(out, m.playerUuid());
+            writeUuid(out, m.groupId());
+            out.writeBoolean(m.party());
+            out.writeBoolean(m.active());
         }
     }
 
@@ -159,7 +169,11 @@ public final class SyncMessageCodec {
      * Decodes a payload; returns {@code null} if the packet does not belong to FlectoneSocial.
      */
     public static SyncMessage decode(byte[] data) throws IOException {
-        if (data == null || data.length < 4) return null;
+        if (data == null || data.length < PACKET_HEADER_UTF_BYTES.length + 1) return null;
+        if (!Arrays.equals(data, 0, PACKET_HEADER_UTF_BYTES.length,
+                PACKET_HEADER_UTF_BYTES, 0, PACKET_HEADER_UTF_BYTES.length)) {
+            return null;
+        }
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(data))) {
             String header = in.readUTF();
             if (!PACKET_HEADER.equals(header)) return null;
@@ -195,7 +209,13 @@ public final class SyncMessageCodec {
                     for (int i = 0; i < count; i++) {
                         UUID mUuid = readUuid(in);
                         String mName = in.readUTF();
-                        PartyRole role = PartyRole.valueOf(in.readUTF());
+                        String rawRole = in.readUTF();
+                        PartyRole role;
+                        try {
+                            role = PartyRole.valueOf(rawRole);
+                        } catch (IllegalArgumentException e) {
+                            throw new IOException("Invalid party role in sync packet: " + rawRole, e);
+                        }
                         long joined = in.readLong();
                         members.put(mUuid, new PartyMember(mUuid, mName, role, joined));
                     }
@@ -208,7 +228,13 @@ public final class SyncMessageCodec {
                         origin, readUuid(in), readUuid(in), in.readUTF(), in.readUTF());
                 case TYPE_PARTY_NOTICE -> {
                     UUID partyId = readUuid(in);
-                    SyncMessage.PartyNoticeKind kind = SyncMessage.PartyNoticeKind.valueOf(in.readUTF());
+                    String rawKind = in.readUTF();
+                    SyncMessage.PartyNoticeKind kind;
+                    try {
+                        kind = SyncMessage.PartyNoticeKind.valueOf(rawKind);
+                    } catch (IllegalArgumentException e) {
+                        yield null;
+                    }
                     String subject = in.readUTF();
                     int count = in.readInt();
                     if (count < 0 || count > MAX_PARTY_MEMBERS) {
@@ -228,6 +254,8 @@ public final class SyncMessageCodec {
                         origin, readUuid(in), in.readUTF(), readUuid(in), in.readUTF(), readUuid(in), in.readLong());
                 case TYPE_CHANNEL_CHAT -> new SyncMessage.ChannelChat(
                         origin, in.readUTF(), in.readUTF(), readUuid(in), in.readUTF(), in.readUTF());
+                case TYPE_VOICE_STATE -> new SyncMessage.VoiceState(
+                        origin, readUuid(in), readUuid(in), in.readBoolean(), in.readBoolean());
                 default -> null;
             };
         }
@@ -244,5 +272,14 @@ public final class SyncMessageCodec {
 
     private static String safe(String s) {
         return s == null ? "" : s;
+    }
+
+    private static byte[] buildUtfHeaderBytes(String header) {
+        byte[] ascii = header.getBytes(StandardCharsets.UTF_8);
+        byte[] prefixed = new byte[ascii.length + 2];
+        prefixed[0] = (byte) ((ascii.length >>> 8) & 0xFF);
+        prefixed[1] = (byte) (ascii.length & 0xFF);
+        System.arraycopy(ascii, 0, prefixed, 2, ascii.length);
+        return prefixed;
     }
 }

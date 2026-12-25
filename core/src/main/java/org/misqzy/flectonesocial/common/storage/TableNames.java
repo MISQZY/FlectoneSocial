@@ -7,16 +7,22 @@ import java.util.regex.Pattern;
  */
 public final class TableNames {
 
-    private static final Pattern SAFE_PREFIX = Pattern.compile("^[A-Za-z0-9_]{0,32}$");
+    private static final Pattern SAFE_PREFIX = Pattern.compile("^(?:[A-Za-z_][A-Za-z0-9_]{0,31})?$");
 
     private final String prefix;
 
     public TableNames(String rawPrefix) {
         String cleaned = rawPrefix == null ? "fs_" : rawPrefix.trim();
         if (!SAFE_PREFIX.matcher(cleaned).matches()) {
-            throw new IllegalArgumentException("Invalid table prefix '" + rawPrefix + "' (allowed: [A-Za-z0-9_], max 32 chars)");
+            throw new IllegalArgumentException(
+                    "Invalid table prefix '" + rawPrefix + "' (must be empty or start with [A-Za-z_] followed by [A-Za-z0-9_], max 32 chars)");
         }
         this.prefix = cleaned;
+    }
+
+    public static boolean isValidPrefix(String rawPrefix) {
+        String cleaned = rawPrefix == null ? "fs_" : rawPrefix.trim();
+        return SAFE_PREFIX.matcher(cleaned).matches();
     }
 
     public String prefix() { return prefix; }

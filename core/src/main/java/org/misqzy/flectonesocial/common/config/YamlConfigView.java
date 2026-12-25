@@ -34,19 +34,18 @@ public final class YamlConfigView implements ConfigView {
 
     public static YamlConfigView load(InputStream stream) {
         if (stream == null) return new YamlConfigView(Collections.emptyMap());
-        LoaderOptions options = new LoaderOptions();
-        options.setMaxAliasesForCollections(50);
-        Yaml yaml = new Yaml(new SafeConstructor(options));
-        Object loaded = yaml.load(stream);
-        return fromObject(loaded);
+        return fromObject(createYaml().load(stream));
     }
 
     public static YamlConfigView parse(String yamlText) {
         if (yamlText == null || yamlText.isBlank()) return new YamlConfigView(Collections.emptyMap());
+        return fromObject(createYaml().load(yamlText));
+    }
+
+    private static Yaml createYaml() {
         LoaderOptions options = new LoaderOptions();
         options.setMaxAliasesForCollections(50);
-        Yaml yaml = new Yaml(new SafeConstructor(options));
-        return fromObject(yaml.load(yamlText));
+        return new Yaml(new SafeConstructor(options));
     }
 
     @SuppressWarnings("unchecked")

@@ -5,24 +5,49 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.misqzy.flectonesocial.common.log.PluginLog;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.SQLException;
 import java.util.Properties;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 /**
  * Embedded H2 SQL storage (default zero-setup backend).
  */
 public final class H2Storage extends BaseSqlStorage {
 
+    private static final Pattern SAFE_FILE_NAME = Pattern.compile("^[A-Za-z0-9._-]+$");
+
     private final File databaseFile;
 
     public H2Storage(Logger logger, File dataFolder, String fileName, String tablePrefix,
                      String pluginVersion, JdbcDriverProvider driverProvider) {
         super(logger, pluginVersion, tablePrefix, driverProvider);
-        String safeName = (fileName == null || fileName.isBlank()) ? "flectonesocial" : fileName.trim();
-        this.databaseFile = new File(dataFolder, safeName);
+        String safeName = sanitizeFileName(fileName, logger);
+        Path basePath = dataFolder.toPath().toAbsolutePath().normalize();
+        Path resolved = basePath.resolve(safeName).normalize();
+        if (!resolved.startsWith(basePath) || resolved.equals(basePath)) {
+            if (logger != null) {
+                logger.warning("Rejected H2 file-name outside data folder; falling back to 'flectonesocial'.");
+            }
+            resolved = basePath.resolve("flectonesocial").normalize();
+        }
+        this.databaseFile = resolved.toFile();
+    }
+
+    private static String sanitizeFileName(String raw, Logger logger) {
+        if (raw == null || raw.isBlank()) return "flectonesocial";
+        String trimmed = raw.trim();
+        if (trimmed.contains("..") || !SAFE_FILE_NAME.matcher(trimmed).matches()) {
+            if (logger != null) {
+                logger.warning("Invalid H2 file-name '" + trimmed
+                        + "' (allowed characters: A-Z, a-z, 0-9, '.', '_', '-'); falling back to 'flectonesocial'.");
+            }
+            return "flectonesocial";
+        }
+        return trimmed;
     }
 
     @Override
@@ -52,12 +77,22 @@ public final class H2Storage extends BaseSqlStorage {
             try (Connection conn = openConnection()) {
                 initializeSchema(conn);
             }
-            return testConnection();
+            if (!testConnection()) {
+                closeAndClear();
+                return false;
+            }
+            return true;
         } catch (Exception | LinkageError e) {
             closeAndClear();
             PluginLog.error(logger, "H2 initialization", e);
             return false;
         }
+    }
+
+    @Override
+    protected void ensureColumnIfMissing(Connection conn, String tableName, String columnName, String columnDefinition)
+            throws SQLException {
+        executeUpdate(conn, "ALTER TABLE " + tableName + " ADD COLUMN IF NOT EXISTS " + columnName + " " + columnDefinition);
     }
 
     @Override
@@ -79,8 +114,8 @@ public final class H2Storage extends BaseSqlStorage {
     @Override
     protected String upsertSettingsSql() {
         return "MERGE INTO " + tables.settings() +
-                " (uuid, last_name, friend_requests, friend_notify, party_invites, chat_mode, active_channel) " +
-                "KEY(uuid) VALUES (?, ?, ?, ?, ?, ?, ?)";
+                " (uuid, last_name, last_name_lower, friend_requests, friend_notify, party_invites, auto_join_voice, chat_mode, active_channel) " +
+                "KEY(uuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
     }
 
     @Override
@@ -88,13 +123,6 @@ public final class H2Storage extends BaseSqlStorage {
         return "MERGE INTO " + tables.friendRequests() +
                 " (sender_uuid, sender_name, target_uuid, target_name, created_at, expires_at) " +
                 "KEY(sender_uuid, target_uuid) VALUES (?, ?, ?, ?, ?, ?)";
-    }
-
-    @Override
-    protected String upsertChannelSql() {
-        return "MERGE INTO " + tables.channels() +
-                " (id, name, name_lower, tag, owner_uuid, password_hash, is_public, created_at) " +
-                "KEY(id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
     }
 
     @Override

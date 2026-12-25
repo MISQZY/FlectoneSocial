@@ -17,7 +17,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -31,7 +33,13 @@ import java.util.logging.Logger;
  */
 public abstract class BaseSqlStorage implements Storage {
 
-    protected static final int SCHEMA_VERSION = 2;
+    protected static final int SCHEMA_VERSION = 4;
+    private static final int NAME_LOOKUP_BATCH_SIZE = 200;
+
+    @FunctionalInterface
+    protected interface SqlTransaction {
+        boolean run(Connection conn) throws SQLException;
+    }
 
     protected final Logger logger;
     protected final String pluginVersion;
@@ -53,8 +61,6 @@ public abstract class BaseSqlStorage implements Storage {
     protected abstract String upsertSettingsSql();
 
     protected abstract String upsertFriendRequestSql();
-
-    protected abstract String upsertChannelSql();
 
     protected abstract String upsertChannelMemberSql();
 
@@ -84,9 +90,11 @@ public abstract class BaseSqlStorage implements Storage {
         executeUpdate(conn, "CREATE TABLE IF NOT EXISTS " + tables.settings() + " (" +
                 "uuid VARCHAR(36) PRIMARY KEY, " +
                 "last_name VARCHAR(32) NOT NULL, " +
+                "last_name_lower VARCHAR(32) NOT NULL DEFAULT '', " +
                 "friend_requests BOOLEAN NOT NULL DEFAULT TRUE, " +
                 "friend_notify BOOLEAN NOT NULL DEFAULT TRUE, " +
                 "party_invites BOOLEAN NOT NULL DEFAULT TRUE, " +
+                "auto_join_voice BOOLEAN, " +
                 "chat_mode VARCHAR(16) NOT NULL DEFAULT 'DEFAULT', " +
                 "active_channel VARCHAR(64)" +
                 suffix);
@@ -146,11 +154,12 @@ public abstract class BaseSqlStorage implements Storage {
                 "PRIMARY KEY (party_id, player_uuid)" +
                 suffix);
 
+        int existingVersion = 0;
         try (PreparedStatement stmt = conn.prepareStatement(
                 "SELECT version FROM " + tables.schemaVersion() + " WHERE id = 1");
              ResultSet rs = stmt.executeQuery()) {
             if (rs.next()) {
-                int existingVersion = rs.getInt(1);
+                existingVersion = rs.getInt(1);
                 if (existingVersion > SCHEMA_VERSION) {
                     logger.warning("Database schema version (" + existingVersion
                             + ") is newer than supported (" + SCHEMA_VERSION
@@ -161,29 +170,84 @@ public abstract class BaseSqlStorage implements Storage {
             PluginLog.warn(logger, "reading schema_version", e);
         }
 
+        ensureColumnIfMissing(conn, tables.settings(), "last_name_lower", "VARCHAR(32) NOT NULL DEFAULT ''");
+        ensureColumnIfMissing(conn, tables.settings(), "auto_join_voice", "BOOLEAN");
+        if (existingVersion > 0 && existingVersion < 3) {
+            executeUpdate(conn, "UPDATE " + tables.settings() + " SET last_name_lower = LOWER(last_name) WHERE last_name_lower = ''");
+        }
+
         ensureSecondaryIndexes(conn);
 
-        try (PreparedStatement stmt = conn.prepareStatement(upsertSchemaVersionSql())) {
-            stmt.setInt(1, SCHEMA_VERSION);
-            stmt.setString(2, pluginVersion);
-            stmt.executeUpdate();
+        if (existingVersion < SCHEMA_VERSION) {
+            try (PreparedStatement stmt = conn.prepareStatement(upsertSchemaVersionSql())) {
+                stmt.setInt(1, SCHEMA_VERSION);
+                stmt.setString(2, pluginVersion);
+                stmt.executeUpdate();
+            }
         }
     }
 
     /**
      * Ensures secondary indexes exist for frequent lookups (player_b friendships,
-     * incoming/expiring friend requests, and username lookup).
+     * incoming/expiring friend requests, case-insensitive username lookup, and active channel).
      */
     protected void ensureSecondaryIndexes(Connection conn) throws SQLException {
         createIndexIfMissing(conn, tables.friends(), tables.prefix() + "idx_friends_player_b", "player_b");
         createIndexIfMissing(conn, tables.friendRequests(), tables.prefix() + "idx_fr_target_expires", "target_uuid, expires_at");
         createIndexIfMissing(conn, tables.friendRequests(), tables.prefix() + "idx_fr_expires", "expires_at");
         createIndexIfMissing(conn, tables.settings(), tables.prefix() + "idx_settings_last_name", "last_name");
+        createIndexIfMissing(conn, tables.settings(), tables.prefix() + "idx_settings_last_name_lower", "last_name_lower");
+        createIndexIfMissing(conn, tables.settings(), tables.prefix() + "idx_settings_active_channel", "active_channel");
         createIndexIfMissing(conn, tables.partyMembers(), tables.prefix() + "idx_party_members_player", "player_uuid");
     }
 
+    protected abstract void ensureColumnIfMissing(Connection conn, String tableName, String columnName, String columnDefinition)
+            throws SQLException;
+
     protected abstract void createIndexIfMissing(Connection conn, String tableName, String indexName, String columns)
             throws SQLException;
+
+    protected boolean inTransaction(String context, SqlTransaction work) {
+        try (Connection conn = openConnection()) {
+            boolean previousAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            boolean committed = false;
+            Throwable primaryFailure = null;
+            try {
+                boolean result = work.run(conn);
+                conn.commit();
+                committed = true;
+                return result;
+            } catch (Throwable t) {
+                primaryFailure = t;
+                throw t;
+            } finally {
+                if (!committed) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException rollbackEx) {
+                        if (primaryFailure != null) {
+                            primaryFailure.addSuppressed(rollbackEx);
+                        } else {
+                            PluginLog.warn(logger, context + " rollback", rollbackEx);
+                        }
+                    }
+                }
+                try {
+                    conn.setAutoCommit(previousAutoCommit);
+                } catch (SQLException acEx) {
+                    if (primaryFailure != null) {
+                        primaryFailure.addSuppressed(acEx);
+                    } else {
+                        PluginLog.warn(logger, context + " restore autoCommit", acEx);
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            PluginLog.warn(logger, context, e);
+            return false;
+        }
+    }
 
     protected static void executeUpdate(Connection conn, String sql) throws SQLException {
         try (PreparedStatement stmt = conn.prepareStatement(sql)) {
@@ -222,7 +286,7 @@ public abstract class BaseSqlStorage implements Storage {
 
     @Override
     public Optional<SocialSettings> loadSettings(UUID playerUuid) {
-        String sql = "SELECT last_name, friend_requests, friend_notify, party_invites, chat_mode, active_channel " +
+        String sql = "SELECT last_name, friend_requests, friend_notify, party_invites, auto_join_voice, chat_mode, active_channel " +
                 "FROM " + tables.settings() + " WHERE uuid = ?";
         try (Connection conn = openConnection();
              PreparedStatement stmt = conn.prepareStatement(sql)) {
@@ -235,12 +299,15 @@ public abstract class BaseSqlStorage implements Storage {
                 } catch (IllegalArgumentException | NullPointerException e) {
                     mode = ChatMode.DEFAULT;
                 }
+                Object rawAutoVoice = rs.getObject("auto_join_voice");
+                Boolean autoJoinVoice = rawAutoVoice == null ? null : rs.getBoolean("auto_join_voice");
                 return Optional.of(new SocialSettings(
                         playerUuid,
                         rs.getString("last_name"),
                         rs.getBoolean("friend_requests"),
                         rs.getBoolean("friend_notify"),
                         rs.getBoolean("party_invites"),
+                        autoJoinVoice,
                         mode,
                         rs.getString("active_channel")
                 ));
@@ -253,15 +320,22 @@ public abstract class BaseSqlStorage implements Storage {
 
     @Override
     public boolean saveSettings(SocialSettings settings) {
+        String lastName = settings.lastKnownName() == null ? "" : settings.lastKnownName();
         try (Connection conn = openConnection();
              PreparedStatement stmt = conn.prepareStatement(upsertSettingsSql())) {
             stmt.setString(1, settings.uuid().toString());
-            stmt.setString(2, settings.lastKnownName());
-            stmt.setBoolean(3, settings.friendRequestsEnabled());
-            stmt.setBoolean(4, settings.friendNotifyEnabled());
-            stmt.setBoolean(5, settings.partyInvitesEnabled());
-            stmt.setString(6, settings.chatMode().name());
-            stmt.setString(7, settings.activeChannelName());
+            stmt.setString(2, lastName);
+            stmt.setString(3, lastName.toLowerCase(Locale.ROOT));
+            stmt.setBoolean(4, settings.friendRequestsEnabled());
+            stmt.setBoolean(5, settings.friendNotifyEnabled());
+            stmt.setBoolean(6, settings.partyInvitesEnabled());
+            if (settings.autoJoinVoice() == null) {
+                stmt.setNull(7, Types.BOOLEAN);
+            } else {
+                stmt.setBoolean(7, settings.autoJoinVoice());
+            }
+            stmt.setString(8, settings.chatMode().name());
+            stmt.setString(9, settings.activeChannelName());
             stmt.executeUpdate();
             return true;
         } catch (SQLException e) {
@@ -273,10 +347,10 @@ public abstract class BaseSqlStorage implements Storage {
     @Override
     public Optional<UUID> findUuidByName(String playerName) {
         if (playerName == null || playerName.isBlank()) return Optional.empty();
-        String sql = "SELECT uuid FROM " + tables.settings() + " WHERE LOWER(last_name) = LOWER(?) LIMIT 1";
+        String sql = "SELECT uuid FROM " + tables.settings() + " WHERE last_name_lower = ? LIMIT 1";
         try (Connection conn = openConnection();
              PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(1, playerName.trim());
+            stmt.setString(1, playerName.trim().toLowerCase(Locale.ROOT));
             try (ResultSet rs = stmt.executeQuery()) {
                 if (rs.next()) return Optional.of(UUID.fromString(rs.getString(1)));
             }
@@ -302,6 +376,48 @@ public abstract class BaseSqlStorage implements Storage {
             PluginLog.warn(logger, "findNameByUuid", e);
         }
         return Optional.empty();
+    }
+
+    @Override
+    public Map<UUID, String> findNamesByUuids(Collection<UUID> playerUuids) {
+        if (playerUuids == null || playerUuids.isEmpty()) return Map.of();
+        List<UUID> unique = new ArrayList<>(playerUuids.size());
+        for (UUID uuid : playerUuids) {
+            if (uuid != null) unique.add(uuid);
+        }
+        if (unique.isEmpty()) return Map.of();
+
+        Map<UUID, String> result = new LinkedHashMap<>(unique.size());
+        try (Connection conn = openConnection()) {
+            for (int start = 0; start < unique.size(); start += NAME_LOOKUP_BATCH_SIZE) {
+                int end = Math.min(unique.size(), start + NAME_LOOKUP_BATCH_SIZE);
+                int count = end - start;
+                StringBuilder sql = new StringBuilder("SELECT uuid, last_name FROM ")
+                        .append(tables.settings())
+                        .append(" WHERE uuid IN (");
+                for (int i = 0; i < count; i++) {
+                    if (i > 0) sql.append(',');
+                    sql.append('?');
+                }
+                sql.append(')');
+                try (PreparedStatement stmt = conn.prepareStatement(sql.toString())) {
+                    for (int i = 0; i < count; i++) {
+                        stmt.setString(i + 1, unique.get(start + i).toString());
+                    }
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        while (rs.next()) {
+                            String name = rs.getString(2);
+                            if (name != null && !name.isBlank()) {
+                                result.put(UUID.fromString(rs.getString(1)), name);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "findNamesByUuids", e);
+        }
+        return result;
     }
 
     @Override
@@ -453,37 +569,16 @@ public abstract class BaseSqlStorage implements Storage {
                  ResultSet rs = stmt.executeQuery()) {
                 while (rs.next()) {
                     UUID channelId = UUID.fromString(rs.getString("channel_id"));
-                    UUID playerUuid = UUID.fromString(rs.getString("player_uuid"));
-                    ChannelRole role;
-                    try {
-                        role = ChannelRole.valueOf(rs.getString("role"));
-                    } catch (IllegalArgumentException | NullPointerException e) {
-                        role = ChannelRole.MEMBER;
-                    }
+                    ChannelMember member = readChannelMember(rs);
                     membersByChannel.computeIfAbsent(channelId, ignored -> new LinkedHashMap<>())
-                            .put(playerUuid, new ChannelMember(
-                                    playerUuid,
-                                    rs.getString("player_name"),
-                                    role,
-                                    rs.getBoolean("muted"),
-                                    rs.getLong("joined_at")
-                            ));
+                            .put(member.uuid(), member);
                 }
             }
             try (PreparedStatement stmt = conn.prepareStatement(channelSql);
                  ResultSet rs = stmt.executeQuery()) {
                 while (rs.next()) {
                     UUID id = UUID.fromString(rs.getString("id"));
-                    result.add(new CustomChannel(
-                            id,
-                            rs.getString("name"),
-                            rs.getString("tag"),
-                            UUID.fromString(rs.getString("owner_uuid")),
-                            rs.getString("password_hash"),
-                            rs.getBoolean("is_public"),
-                            rs.getLong("created_at"),
-                            membersByChannel.getOrDefault(id, Map.of())
-                    ));
+                    result.add(readChannel(rs, id, membersByChannel.getOrDefault(id, Map.of())));
                 }
             }
         } catch (SQLException e) {
@@ -512,33 +607,12 @@ public abstract class BaseSqlStorage implements Storage {
                     mStmt.setString(1, id.toString());
                     try (ResultSet mRs = mStmt.executeQuery()) {
                         while (mRs.next()) {
-                            UUID playerUuid = UUID.fromString(mRs.getString("player_uuid"));
-                            ChannelRole role;
-                            try {
-                                role = ChannelRole.valueOf(mRs.getString("role"));
-                            } catch (IllegalArgumentException | NullPointerException e) {
-                                role = ChannelRole.MEMBER;
-                            }
-                            members.put(playerUuid, new ChannelMember(
-                                    playerUuid,
-                                    mRs.getString("player_name"),
-                                    role,
-                                    mRs.getBoolean("muted"),
-                                    mRs.getLong("joined_at")
-                            ));
+                            ChannelMember member = readChannelMember(mRs);
+                            members.put(member.uuid(), member);
                         }
                     }
                 }
-                return Optional.of(new CustomChannel(
-                        id,
-                        rs.getString("name"),
-                        rs.getString("tag"),
-                        UUID.fromString(rs.getString("owner_uuid")),
-                        rs.getString("password_hash"),
-                        rs.getBoolean("is_public"),
-                        rs.getLong("created_at"),
-                        members
-                ));
+                return Optional.of(readChannel(rs, id, members));
             }
         } catch (SQLException e) {
             PluginLog.warn(logger, "loadChannelByName", e);
@@ -548,43 +622,41 @@ public abstract class BaseSqlStorage implements Storage {
 
     @Override
     public boolean saveChannel(CustomChannel channel) {
-        try (Connection conn = openConnection()) {
-            boolean previousAutoCommit = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-                try (PreparedStatement stmt = conn.prepareStatement(upsertChannelSql())) {
-                    stmt.setString(1, channel.id().toString());
-                    stmt.setString(2, channel.name());
-                    stmt.setString(3, channel.normalizedName());
-                    stmt.setString(4, channel.tag());
-                    stmt.setString(5, channel.ownerUuid().toString());
-                    stmt.setString(6, channel.passwordHash());
-                    stmt.setBoolean(7, channel.isPublic());
-                    stmt.setLong(8, channel.createdAtMillis());
+        String updateSql = updateChannelByIdSql();
+        String insertSql = insertChannelSql();
+        return inTransaction("saveChannel", conn -> {
+            int updated;
+            try (PreparedStatement stmt = conn.prepareStatement(updateSql)) {
+                bindChannelUpdate(stmt, channel);
+                updated = stmt.executeUpdate();
+            }
+            if (updated == 0) {
+                try (PreparedStatement stmt = conn.prepareStatement(insertSql)) {
+                    bindChannelInsert(stmt, channel);
                     stmt.executeUpdate();
                 }
+            }
+            if (!channel.members().isEmpty()) {
                 try (PreparedStatement stmt = conn.prepareStatement(upsertChannelMemberSql())) {
                     for (ChannelMember member : channel.members().values()) {
-                        stmt.setString(1, channel.id().toString());
-                        stmt.setString(2, member.uuid().toString());
-                        stmt.setString(3, member.name());
-                        stmt.setString(4, member.role().name());
-                        stmt.setBoolean(5, member.muted());
-                        stmt.setLong(6, member.joinedAtMillis());
+                        bindChannelMemberUpsert(stmt, channel.id(), member);
                         stmt.addBatch();
                     }
                     stmt.executeBatch();
                 }
-                conn.commit();
-                return true;
-            } catch (SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(previousAutoCommit);
             }
+            return true;
+        });
+    }
+
+    @Override
+    public boolean saveChannelMetadata(CustomChannel channel) {
+        try (Connection conn = openConnection();
+             PreparedStatement stmt = conn.prepareStatement(updateChannelByIdSql())) {
+            bindChannelUpdate(stmt, channel);
+            return stmt.executeUpdate() > 0;
         } catch (SQLException e) {
-            PluginLog.warn(logger, "saveChannel", e);
+            PluginLog.warn(logger, "saveChannelMetadata", e);
             return false;
         }
     }
@@ -593,43 +665,23 @@ public abstract class BaseSqlStorage implements Storage {
     public boolean deleteChannel(UUID channelId) {
         String deleteMembers = "DELETE FROM " + tables.channelMembers() + " WHERE channel_id = ?";
         String deleteChannel = "DELETE FROM " + tables.channels() + " WHERE id = ?";
-        try (Connection conn = openConnection()) {
-            boolean prev = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-                try (PreparedStatement m = conn.prepareStatement(deleteMembers)) {
-                    m.setString(1, channelId.toString());
-                    m.executeUpdate();
-                }
-                int removed;
-                try (PreparedStatement c = conn.prepareStatement(deleteChannel)) {
-                    c.setString(1, channelId.toString());
-                    removed = c.executeUpdate();
-                }
-                conn.commit();
-                return removed > 0;
-            } catch (SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(prev);
+        return inTransaction("deleteChannel", conn -> {
+            try (PreparedStatement m = conn.prepareStatement(deleteMembers)) {
+                m.setString(1, channelId.toString());
+                m.executeUpdate();
             }
-        } catch (SQLException e) {
-            PluginLog.warn(logger, "deleteChannel", e);
-            return false;
-        }
+            try (PreparedStatement c = conn.prepareStatement(deleteChannel)) {
+                c.setString(1, channelId.toString());
+                return c.executeUpdate() > 0;
+            }
+        });
     }
 
     @Override
     public boolean saveChannelMember(UUID channelId, ChannelMember member) {
         try (Connection conn = openConnection();
              PreparedStatement stmt = conn.prepareStatement(upsertChannelMemberSql())) {
-            stmt.setString(1, channelId.toString());
-            stmt.setString(2, member.uuid().toString());
-            stmt.setString(3, member.name());
-            stmt.setString(4, member.role().name());
-            stmt.setBoolean(5, member.muted());
-            stmt.setLong(6, member.joinedAtMillis());
+            bindChannelMemberUpsert(stmt, channelId, member);
             stmt.executeUpdate();
             return true;
         } catch (SQLException e) {
@@ -694,16 +746,11 @@ public abstract class BaseSqlStorage implements Storage {
                 try (PreparedStatement stmt = conn.prepareStatement(memberSql);
                      ResultSet rs = stmt.executeQuery()) {
                     while (rs.next()) {
-                        UUID partyId = UUID.fromString(rs.getString(1));
+                        UUID partyId = UUID.fromString(rs.getString("party_id"));
                         PartyRow row = rows.get(partyId);
                         if (row == null) continue;
-                        UUID playerUuid = UUID.fromString(rs.getString(2));
-                        row.members.put(playerUuid, new PartyMember(
-                                playerUuid,
-                                rs.getString(3),
-                                parsePartyRole(rs.getString(4)),
-                                rs.getLong(5)
-                        ));
+                        PartyMember member = readPartyMember(rs);
+                        row.members.put(member.uuid(), member);
                     }
                 }
             }
@@ -722,9 +769,6 @@ public abstract class BaseSqlStorage implements Storage {
     @Override
     public Optional<Party> loadPartyForPlayer(UUID playerUuid) {
         String lookupSql = "SELECT party_id FROM " + tables.partyMembers() + " WHERE player_uuid = ? LIMIT 1";
-        String partySql = "SELECT id, name, leader_uuid, is_open, created_at FROM " + tables.parties() + " WHERE id = ?";
-        String memberSql = "SELECT player_uuid, player_name, role, joined_at FROM " + tables.partyMembers()
-                + " WHERE party_id = ? ORDER BY joined_at ASC";
         try (Connection conn = openConnection()) {
             UUID partyId;
             try (PreparedStatement stmt = conn.prepareStatement(lookupSql)) {
@@ -734,37 +778,7 @@ public abstract class BaseSqlStorage implements Storage {
                     partyId = UUID.fromString(rs.getString(1));
                 }
             }
-            String name;
-            UUID leaderUuid;
-            boolean open;
-            long createdAt;
-            try (PreparedStatement stmt = conn.prepareStatement(partySql)) {
-                stmt.setString(1, partyId.toString());
-                try (ResultSet rs = stmt.executeQuery()) {
-                    if (!rs.next()) return Optional.empty();
-                    name = rs.getString(2);
-                    leaderUuid = UUID.fromString(rs.getString(3));
-                    open = rs.getBoolean(4);
-                    createdAt = rs.getLong(5);
-                }
-            }
-            Map<UUID, PartyMember> members = new LinkedHashMap<>();
-            try (PreparedStatement stmt = conn.prepareStatement(memberSql)) {
-                stmt.setString(1, partyId.toString());
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        UUID memberUuid = UUID.fromString(rs.getString(1));
-                        members.put(memberUuid, new PartyMember(
-                                memberUuid,
-                                rs.getString(2),
-                                parsePartyRole(rs.getString(3)),
-                                rs.getLong(4)
-                        ));
-                    }
-                }
-            }
-            if (members.isEmpty()) return Optional.empty();
-            return Optional.of(new Party(partyId, name, leaderUuid, open, createdAt, members));
+            return loadPartyById(conn, partyId);
         } catch (SQLException e) {
             PluginLog.warn(logger, "loadPartyForPlayer", e);
             return Optional.empty();
@@ -772,23 +786,68 @@ public abstract class BaseSqlStorage implements Storage {
     }
 
     @Override
+    public Optional<Party> loadPartyById(UUID partyId) {
+        if (partyId == null) return Optional.empty();
+        try (Connection conn = openConnection()) {
+            return loadPartyById(conn, partyId);
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "loadPartyById", e);
+            return Optional.empty();
+        }
+    }
+
+    private Optional<Party> loadPartyById(Connection conn, UUID partyId) throws SQLException {
+        String partySql = "SELECT id, name, leader_uuid, is_open, created_at FROM " + tables.parties() + " WHERE id = ?";
+        String memberSql = "SELECT player_uuid, player_name, role, joined_at FROM " + tables.partyMembers()
+                + " WHERE party_id = ? ORDER BY joined_at ASC";
+        String name;
+        UUID leaderUuid;
+        boolean open;
+        long createdAt;
+        try (PreparedStatement stmt = conn.prepareStatement(partySql)) {
+            stmt.setString(1, partyId.toString());
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (!rs.next()) return Optional.empty();
+                name = rs.getString(2);
+                leaderUuid = UUID.fromString(rs.getString(3));
+                open = rs.getBoolean(4);
+                createdAt = rs.getLong(5);
+            }
+        }
+        Map<UUID, PartyMember> members = new LinkedHashMap<>();
+        try (PreparedStatement stmt = conn.prepareStatement(memberSql)) {
+            stmt.setString(1, partyId.toString());
+            try (ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    PartyMember member = readPartyMember(rs);
+                    members.put(member.uuid(), member);
+                }
+            }
+        }
+        if (members.isEmpty()) return Optional.empty();
+        return Optional.of(new Party(partyId, name, leaderUuid, open, createdAt, members));
+    }
+
+    @Override
     public boolean saveParty(Party party) {
         String clearMembers = "DELETE FROM " + tables.partyMembers() + " WHERE party_id = ?";
-        try (Connection conn = openConnection()) {
-            boolean prev = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-                try (PreparedStatement stmt = conn.prepareStatement(upsertPartySql())) {
-                    stmt.setString(1, party.id().toString());
-                    stmt.setString(2, party.name());
-                    stmt.setString(3, party.leaderUuid().toString());
-                    stmt.setBoolean(4, party.open());
-                    stmt.setLong(5, party.createdAtMillis());
-                    stmt.executeUpdate();
-                }
-                try (PreparedStatement stmt = conn.prepareStatement(clearMembers)) {
-                    stmt.setString(1, party.id().toString());
-                    stmt.executeUpdate();
+        String clearStalePlayerMembership = "DELETE FROM " + tables.partyMembers() + " WHERE player_uuid = ?";
+        return inTransaction("saveParty", conn -> {
+            try (PreparedStatement stmt = conn.prepareStatement(upsertPartySql())) {
+                bindPartyUpsert(stmt, party);
+                stmt.executeUpdate();
+            }
+            try (PreparedStatement stmt = conn.prepareStatement(clearMembers)) {
+                stmt.setString(1, party.id().toString());
+                stmt.executeUpdate();
+            }
+            if (!party.members().isEmpty()) {
+                try (PreparedStatement stmt = conn.prepareStatement(clearStalePlayerMembership)) {
+                    for (UUID memberUuid : party.members().keySet()) {
+                        stmt.setString(1, memberUuid.toString());
+                        stmt.addBatch();
+                    }
+                    stmt.executeBatch();
                 }
                 try (PreparedStatement stmt = conn.prepareStatement(upsertPartyMemberSql())) {
                     for (PartyMember member : party.members().values()) {
@@ -801,16 +860,23 @@ public abstract class BaseSqlStorage implements Storage {
                     }
                     stmt.executeBatch();
                 }
-                conn.commit();
-                return true;
-            } catch (SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(prev);
             }
+            return true;
+        });
+    }
+
+    @Override
+    public boolean savePartyMetadata(Party party) {
+        String sql = "UPDATE " + tables.parties() + " SET name = ?, leader_uuid = ?, is_open = ? WHERE id = ?";
+        try (Connection conn = openConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, party.name());
+            stmt.setString(2, party.leaderUuid().toString());
+            stmt.setBoolean(3, party.open());
+            stmt.setString(4, party.id().toString());
+            return stmt.executeUpdate() > 0;
         } catch (SQLException e) {
-            PluginLog.warn(logger, "saveParty", e);
+            PluginLog.warn(logger, "savePartyMetadata", e);
             return false;
         }
     }
@@ -819,30 +885,108 @@ public abstract class BaseSqlStorage implements Storage {
     public boolean deleteParty(UUID partyId) {
         String deleteMembers = "DELETE FROM " + tables.partyMembers() + " WHERE party_id = ?";
         String deleteParty = "DELETE FROM " + tables.parties() + " WHERE id = ?";
-        try (Connection conn = openConnection()) {
-            boolean prev = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-                try (PreparedStatement m = conn.prepareStatement(deleteMembers)) {
-                    m.setString(1, partyId.toString());
-                    m.executeUpdate();
-                }
-                int removed;
-                try (PreparedStatement p = conn.prepareStatement(deleteParty)) {
-                    p.setString(1, partyId.toString());
-                    removed = p.executeUpdate();
-                }
-                conn.commit();
-                return removed > 0;
-            } catch (SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(prev);
+        return inTransaction("deleteParty", conn -> {
+            try (PreparedStatement m = conn.prepareStatement(deleteMembers)) {
+                m.setString(1, partyId.toString());
+                m.executeUpdate();
             }
-        } catch (SQLException e) {
-            PluginLog.warn(logger, "deleteParty", e);
-            return false;
+            try (PreparedStatement p = conn.prepareStatement(deleteParty)) {
+                p.setString(1, partyId.toString());
+                return p.executeUpdate() > 0;
+            }
+        });
+    }
+
+    private String insertChannelSql() {
+        return "INSERT INTO " + tables.channels() +
+                " (id, name, name_lower, tag, owner_uuid, password_hash, is_public, created_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+    }
+
+    private String updateChannelByIdSql() {
+        return "UPDATE " + tables.channels() +
+                " SET name = ?, name_lower = ?, tag = ?, owner_uuid = ?, password_hash = ?, is_public = ? " +
+                "WHERE id = ?";
+    }
+
+    private static void bindChannelInsert(PreparedStatement stmt, CustomChannel channel) throws SQLException {
+        stmt.setString(1, channel.id().toString());
+        stmt.setString(2, channel.name());
+        stmt.setString(3, channel.normalizedName());
+        stmt.setString(4, channel.tag());
+        stmt.setString(5, channel.ownerUuid().toString());
+        stmt.setString(6, channel.passwordHash());
+        stmt.setBoolean(7, channel.isPublic());
+        stmt.setLong(8, channel.createdAtMillis());
+    }
+
+    private static void bindChannelUpdate(PreparedStatement stmt, CustomChannel channel) throws SQLException {
+        stmt.setString(1, channel.name());
+        stmt.setString(2, channel.normalizedName());
+        stmt.setString(3, channel.tag());
+        stmt.setString(4, channel.ownerUuid().toString());
+        stmt.setString(5, channel.passwordHash());
+        stmt.setBoolean(6, channel.isPublic());
+        stmt.setString(7, channel.id().toString());
+    }
+
+    private static void bindChannelMemberUpsert(PreparedStatement stmt, UUID channelId, ChannelMember member)
+            throws SQLException {
+        stmt.setString(1, channelId.toString());
+        stmt.setString(2, member.uuid().toString());
+        stmt.setString(3, member.name());
+        stmt.setString(4, member.role().name());
+        stmt.setBoolean(5, member.muted());
+        stmt.setLong(6, member.joinedAtMillis());
+    }
+
+    private static void bindPartyUpsert(PreparedStatement stmt, Party party) throws SQLException {
+        stmt.setString(1, party.id().toString());
+        stmt.setString(2, party.name());
+        stmt.setString(3, party.leaderUuid().toString());
+        stmt.setBoolean(4, party.open());
+        stmt.setLong(5, party.createdAtMillis());
+    }
+
+    private static ChannelMember readChannelMember(ResultSet rs) throws SQLException {
+        return new ChannelMember(
+                UUID.fromString(rs.getString("player_uuid")),
+                rs.getString("player_name"),
+                parseChannelRole(rs.getString("role")),
+                rs.getBoolean("muted"),
+                rs.getLong("joined_at")
+        );
+    }
+
+    private static CustomChannel readChannel(ResultSet rs, UUID id, Map<UUID, ChannelMember> members)
+            throws SQLException {
+        return new CustomChannel(
+                id,
+                rs.getString("name"),
+                rs.getString("tag"),
+                UUID.fromString(rs.getString("owner_uuid")),
+                rs.getString("password_hash"),
+                rs.getBoolean("is_public"),
+                rs.getLong("created_at"),
+                members
+        );
+    }
+
+    private static PartyMember readPartyMember(ResultSet rs) throws SQLException {
+        return new PartyMember(
+                UUID.fromString(rs.getString("player_uuid")),
+                rs.getString("player_name"),
+                parsePartyRole(rs.getString("role")),
+                rs.getLong("joined_at")
+        );
+    }
+
+    private static ChannelRole parseChannelRole(String raw) {
+        if (raw == null) return ChannelRole.MEMBER;
+        try {
+            return ChannelRole.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return ChannelRole.MEMBER;
         }
     }
 
