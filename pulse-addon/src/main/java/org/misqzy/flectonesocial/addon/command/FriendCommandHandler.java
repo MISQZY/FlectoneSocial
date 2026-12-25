@@ -74,13 +74,13 @@ final class FriendCommandHandler {
             switch (res.status()) {
                 case SUCCESS -> {
                     support.sender.sendSystem(actor, loc -> loc.friend().requestSent(), Map.of("target", target.name()));
-                    if (target.isOnline()) {
+                    if (support.isLocalPlayer(target)) {
                         support.sender.sendNotify(target, loc -> loc.friend().requestReceived(), Map.of("sender", actor.name()));
                     }
                 }
                 case AUTO_ACCEPTED -> {
                     support.sender.sendSystem(actor, loc -> loc.friend().requestAccepted(), Map.of("target", target.name()));
-                    if (target.isOnline()) {
+                    if (support.isLocalPlayer(target)) {
                         support.sender.sendNotify(target, loc -> loc.friend().requestAccepted(), Map.of("target", actor.name()));
                     }
                 }
@@ -110,7 +110,7 @@ final class FriendCommandHandler {
                 case SUCCESS -> {
                     support.sender.sendSystem(actor, loc -> loc.friend().requestAccepted(), Map.of("target", resolvedName));
                     FPlayer requester = support.fPlayerService.getFPlayer(targetUuid);
-                    if (!requester.isUnknown() && requester.isOnline()) {
+                    if (support.isLocalPlayer(requester)) {
                         support.sender.sendNotify(requester, loc -> loc.friend().requestAccepted(), Map.of("target", actor.name()));
                     }
                 }

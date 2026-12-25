@@ -202,14 +202,16 @@ final class SocialCommandSupport {
                 false, false);
     }
 
-    void notifyParty(Party party, Function<SocialLocalization, String> template, Map<String, String> placeholders) {
-        if (party == null) return;
-        for (PartyMember member : party.memberList()) {
-            FPlayer fp = fPlayerService.getFPlayer(member.uuid());
-            if (!fp.isUnknown() && fp.isOnline()) {
-                sender.sendNotify(fp, template, placeholders);
-            }
-        }
+    boolean isLocalPlayer(FPlayer fp) {
+        return chatDispatcher != null ? chatDispatcher.isLocalPlayer(fp) : (fp != null && !fp.isUnknown() && fp.isOnline());
+    }
+
+    void notifyParty(Party party, org.misqzy.flectonesocial.common.network.SyncMessage.PartyNoticeKind kind, String subject) {
+        chatDispatcher.notifyParty(party, kind, subject);
+    }
+
+    void notifyParty(Party party, org.misqzy.flectonesocial.common.network.SyncMessage.PartyNoticeKind kind, String subject, UUID extraRecipient) {
+        chatDispatcher.notifyParty(party, kind, subject, extraRecipient);
     }
 
     boolean canSee(FPlayer viewer, FPlayer target) {

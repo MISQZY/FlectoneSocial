@@ -10,6 +10,7 @@ import org.misqzy.flectonesocial.common.domain.Party;
 import org.misqzy.flectonesocial.common.domain.PartyMember;
 import org.misqzy.flectonesocial.common.domain.PartyRole;
 import org.misqzy.flectonesocial.common.domain.SocialSettings;
+import org.misqzy.flectonesocial.common.network.SyncMessage;
 import org.misqzy.flectonesocial.common.service.PartyService;
 
 import java.util.ArrayList;
@@ -98,7 +99,9 @@ final class PartyCommandHandler {
             switch (res.status()) {
                 case SUCCESS -> {
                     support.sender.sendSystem(actor, loc -> loc.party().invited(), Map.of("target", target.name()));
-                    support.sender.sendNotify(target, loc -> loc.party().inviteReceived(), Map.of("sender", actor.name()));
+                    if (support.isLocalPlayer(target)) {
+                        support.sender.sendNotify(target, loc -> loc.party().inviteReceived(), Map.of("sender", actor.name()));
+                    }
                 }
                 case TARGET_ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().targetInParty(), Map.of("target", target.name()));
                 case TARGET_INVITES_DISABLED -> support.sender.sendSystem(actor, loc -> loc.party().invitesDisabled(), Map.of("target", target.name()));
@@ -117,7 +120,7 @@ final class PartyCommandHandler {
             UUID inviterUuid = inviterName == null ? null : support.resolveUuid(inviterName).orElse(null);
             var res = support.core.parties().acceptInvite(actor.uuid(), actor.name(), inviterUuid);
             switch (res.status()) {
-                case SUCCESS -> support.notifyParty(res.party(), loc -> loc.party().joined(), Map.of("player", actor.name()));
+                case SUCCESS -> support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.JOINED, actor.name());
                 case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
                 case PARTY_FULL -> support.sender.sendSystem(actor, loc -> loc.party().partyFull(), Map.of());
                 case INVITE_NOT_FOUND, PARTY_NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.party().inviteNotFound(), Map.of());
@@ -134,9 +137,9 @@ final class PartyCommandHandler {
             switch (res.status()) {
                 case SUCCESS -> {
                     if (res.party().open()) {
-                        support.notifyParty(res.party(), loc -> loc.party().opened(), Map.of("leader", actor.name()));
+                        support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.OPENED, actor.name());
                     } else {
-                        support.notifyParty(res.party(), loc -> loc.party().closed(), Map.of());
+                        support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.CLOSED, "");
                     }
                 }
                 case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
@@ -157,7 +160,7 @@ final class PartyCommandHandler {
             }
             var res = support.core.parties().joinOpenParty(actor.uuid(), actor.name(), leaderUuid);
             switch (res.status()) {
-                case SUCCESS -> support.notifyParty(res.party(), loc -> loc.party().joined(), Map.of("player", actor.name()));
+                case SUCCESS -> support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.JOINED, actor.name());
                 case ALREADY_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().alreadyInParty(), Map.of());
                 case PARTY_NOT_OPEN -> support.sender.sendSystem(actor, loc -> loc.party().notOpen(), Map.of());
                 case PARTY_FULL -> support.sender.sendSystem(actor, loc -> loc.party().partyFull(), Map.of());
@@ -182,13 +185,12 @@ final class PartyCommandHandler {
             support.clearPulseChatIf(actor, PulseChatRegistrar.CHAT_PARTY);
             support.sender.sendSystem(actor, loc -> loc.party().left(), Map.of("player", actor.name()));
             if (res.party() != null && res.party().size() > 0 && !res.party().isMember(actor.uuid())) {
-                support.notifyParty(res.party(), loc -> loc.party().left(), Map.of("player", actor.name()));
+                support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.LEFT, actor.name());
                 if (wasLeader) {
                     String newLeaderName = res.party().leader()
                             .map(PartyMember::name)
                             .orElseGet(() -> support.core.friends().resolveName(res.party().leaderUuid()));
-                    support.notifyParty(res.party(), loc -> loc.party().leaderTransferred(),
-                            Map.of("target", newLeaderName));
+                    support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.LEADER_TRANSFERRED, newLeaderName);
                 }
             }
         });
@@ -210,10 +212,7 @@ final class PartyCommandHandler {
                     if (!kicked.isUnknown()) {
                         support.clearPulseChatIf(kicked, PulseChatRegistrar.CHAT_PARTY);
                     }
-                    support.notifyParty(res.party(), loc -> loc.party().kicked(), Map.of("target", resolvedName));
-                    if (!kicked.isUnknown() && kicked.isOnline()) {
-                        support.sender.sendNotify(kicked, loc -> loc.party().kicked(), Map.of("target", kicked.name()));
-                    }
+                    support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.KICKED, resolvedName, targetUuid);
                 }
                 case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
                 case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
@@ -235,7 +234,7 @@ final class PartyCommandHandler {
             var res = support.core.parties().transferLeader(actor.uuid(), targetUuid);
             if (res.status() == PartyService.Status.SUCCESS) {
                 String resolvedName = support.core.friends().resolveName(targetUuid);
-                support.notifyParty(res.party(), loc -> loc.party().leaderTransferred(), Map.of("target", resolvedName));
+                support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.LEADER_TRANSFERRED, resolvedName);
             } else if (res.status() == PartyService.Status.NOT_IN_PARTY) {
                 support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
             } else if (res.status() == PartyService.Status.TARGET_NOT_IN_PARTY) {
@@ -257,8 +256,8 @@ final class PartyCommandHandler {
             var res = support.core.parties().setMemberRole(actor.uuid(), targetUuid, newRole);
             switch (res.status()) {
                 case SUCCESS -> support.notifyParty(res.party(),
-                        newRole == PartyRole.MODERATOR ? loc -> loc.party().promoted() : loc -> loc.party().demoted(),
-                        Map.of("target", support.core.friends().resolveName(targetUuid)));
+                        newRole == PartyRole.MODERATOR ? SyncMessage.PartyNoticeKind.PROMOTED : SyncMessage.PartyNoticeKind.DEMOTED,
+                        support.core.friends().resolveName(targetUuid));
                 case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
                 case TARGET_NOT_IN_PARTY -> support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
                 case INVALID_ROLE_CHANGE, SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.party().invalidRoleChange(), Map.of());
@@ -277,7 +276,7 @@ final class PartyCommandHandler {
                     FPlayer fp = support.fPlayerService.getFPlayer(member.uuid());
                     if (!fp.isUnknown()) support.clearPulseChatIf(fp, PulseChatRegistrar.CHAT_PARTY);
                 }
-                support.notifyParty(res.party(), loc -> loc.party().disbanded(), Map.of());
+                support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.DISBANDED, "");
             } else if (res.status() == PartyService.Status.NOT_IN_PARTY) {
                 support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
             } else {

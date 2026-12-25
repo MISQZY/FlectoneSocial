@@ -2,6 +2,7 @@ package org.misqzy.flectonesocial.addon.bridge;
 
 import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.module.command.spy.SpyModule;
+import net.flectone.pulse.platform.adapter.PlatformPlayerAdapter;
 import net.flectone.pulse.platform.sender.MuteSender;
 import net.flectone.pulse.service.FPlayerService;
 import net.flectone.pulse.service.SocialService;
@@ -19,6 +20,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 
 /**
  * Coordinates local and cross-server delivery of Friend, Party, and Custom Channel
@@ -33,6 +35,7 @@ public final class SocialChatDispatcher {
     private volatile SocialService pulseSocialService;
     private volatile MuteSender muteSender;
     private volatile SpyModule spyModule;
+    private volatile PlatformPlayerAdapter platformPlayerAdapter;
     private volatile SocialEventListener eventListener = SocialEventListener.NOOP;
 
     public SocialChatDispatcher(SocialCore core, PulseMessageSender sender) {
@@ -42,10 +45,46 @@ public final class SocialChatDispatcher {
 
     public void attach(FPlayerService fPlayerService, SocialService pulseSocialService,
                        MuteSender muteSender, SpyModule spyModule) {
+        attach(fPlayerService, pulseSocialService, muteSender, spyModule, null);
+    }
+
+    public void attach(FPlayerService fPlayerService, SocialService pulseSocialService,
+                       MuteSender muteSender, SpyModule spyModule,
+                       PlatformPlayerAdapter platformPlayerAdapter) {
         this.fPlayerService = fPlayerService;
         this.pulseSocialService = pulseSocialService;
         this.muteSender = muteSender;
         this.spyModule = spyModule;
+        this.platformPlayerAdapter = platformPlayerAdapter;
+    }
+
+    /** Returns {@code true} only when the player is connected to THIS backend server. */
+    public boolean isLocalPlayer(FPlayer player) {
+        if (player == null || player.isUnknown()) return false;
+        PlatformPlayerAdapter adapter = this.platformPlayerAdapter;
+        if (adapter != null) {
+            return adapter.isOnline(player.uuid());
+        }
+        return player.isOnline();
+    }
+
+    public void notifyParty(Party party, SyncMessage.PartyNoticeKind kind, String subject) {
+        notifyParty(party, kind, subject, null);
+    }
+
+    public void notifyParty(Party party, SyncMessage.PartyNoticeKind kind, String subject, UUID extraRecipient) {
+        if (party == null || kind == null) return;
+        Set<UUID> recipients = new LinkedHashSet<>(party.members().keySet());
+        if (extraRecipient != null) recipients.add(extraRecipient);
+        if (recipients.isEmpty()) return;
+
+        deliverPartyNoticeLocal(recipients, kind, subject);
+
+        SocialFeatureConfig cfg = core.featureConfig();
+        if (cfg.proxySyncEnabled() && core.messenger().isEnabled()) {
+            core.messenger().send(new SyncMessage.PartyNotice(
+                    core.platform().serverId(), party.id(), recipients, kind, subject));
+        }
     }
 
     public void setEventListener(SocialEventListener listener) {
@@ -190,24 +229,57 @@ public final class SocialChatDispatcher {
             deliverPresenceLocal(m.playerUuid(), m.playerName(), target.isUnknown() ? null : target, vanished, m.online());
         } else if (message instanceof SyncMessage.FriendRequestSent m) {
             FPlayer target = players.getFPlayer(m.targetUuid());
-            if (!target.isUnknown() && target.isOnline()) {
+            if (isLocalPlayer(target)) {
                 sender.sendNotify(target, loc -> loc.friend().requestReceived(), Map.of("sender", m.senderName()));
             }
         } else if (message instanceof SyncMessage.FriendAccepted m) {
             FPlayer requester = players.getFPlayer(m.requesterUuid());
-            if (!requester.isUnknown() && requester.isOnline()) {
+            if (isLocalPlayer(requester)) {
                 sender.sendNotify(requester, loc -> loc.friend().requestAccepted(), Map.of("target", m.accepterName()));
             }
         } else if (message instanceof SyncMessage.PartyInviteSent m) {
             FPlayer target = players.getFPlayer(m.targetUuid());
-            if (!target.isUnknown() && target.isOnline()) {
+            if (isLocalPlayer(target)) {
                 sender.sendNotify(target, loc -> loc.party().inviteReceived(), Map.of("sender", m.inviterName()));
             }
+        } else if (message instanceof SyncMessage.PartyNotice m) {
+            deliverPartyNoticeLocal(m.recipients(), m.kind(), m.subject());
         } else if (message instanceof SyncMessage.ChannelInviteSent m) {
             FPlayer target = players.getFPlayer(m.targetUuid());
-            if (!target.isUnknown() && target.isOnline()) {
+            if (isLocalPlayer(target)) {
                 sender.sendNotify(target, loc -> loc.channel().inviteReceived(),
                         Map.of("sender", m.inviterName(), "channel", m.channelName()));
+            }
+        }
+    }
+
+    private void deliverPartyNoticeLocal(Set<UUID> recipients, SyncMessage.PartyNoticeKind kind, String subject) {
+        FPlayerService players = this.fPlayerService;
+        if (players == null || recipients == null || recipients.isEmpty()) return;
+
+        String safeSubject = subject == null ? "" : subject;
+        Function<SocialLocalization, String> template = switch (kind) {
+            case JOINED -> loc -> loc.party().joined();
+            case LEFT -> loc -> loc.party().left();
+            case KICKED -> loc -> loc.party().kicked();
+            case DISBANDED -> loc -> loc.party().disbanded();
+            case LEADER_TRANSFERRED -> loc -> loc.party().leaderTransferred();
+            case PROMOTED -> loc -> loc.party().promoted();
+            case DEMOTED -> loc -> loc.party().demoted();
+            case OPENED -> loc -> loc.party().opened();
+            case CLOSED -> loc -> loc.party().closed();
+        };
+        Map<String, String> placeholders = switch (kind) {
+            case JOINED, LEFT -> Map.of("player", safeSubject);
+            case KICKED, LEADER_TRANSFERRED, PROMOTED, DEMOTED -> Map.of("target", safeSubject);
+            case OPENED -> Map.of("leader", safeSubject);
+            case DISBANDED, CLOSED -> Map.of();
+        };
+
+        for (UUID memberUuid : recipients) {
+            FPlayer member = players.getFPlayer(memberUuid);
+            if (isLocalPlayer(member)) {
+                sender.sendNotify(member, template, placeholders);
             }
         }
     }
@@ -218,7 +290,7 @@ public final class SocialChatDispatcher {
         Set<FPlayer> receivers = new LinkedHashSet<>();
         for (UUID memberUuid : party.members().keySet()) {
             FPlayer member = players.getFPlayer(memberUuid);
-            if (!member.isUnknown() && member.isOnline() && !isIgnoredBy(member, senderPlayer)) {
+            if (isLocalPlayer(member) && !isIgnoredBy(member, senderPlayer)) {
                 receivers.add(member);
             }
         }
@@ -232,12 +304,12 @@ public final class SocialChatDispatcher {
         if (players == null) return Set.of();
         Set<UUID> friendUuids = core.friends().getCachedFriendUuids(senderUuid);
         Set<FPlayer> receivers = new LinkedHashSet<>();
-        if (senderPlayer != null && !senderPlayer.isUnknown() && senderPlayer.isOnline()) {
+        if (isLocalPlayer(senderPlayer)) {
             receivers.add(senderPlayer);
         }
         for (UUID friendUuid : friendUuids) {
             FPlayer friend = players.getFPlayer(friendUuid);
-            if (!friend.isUnknown() && friend.isOnline() && !isIgnoredBy(friend, senderPlayer)) {
+            if (isLocalPlayer(friend) && !isIgnoredBy(friend, senderPlayer)) {
                 receivers.add(friend);
             }
         }
@@ -252,7 +324,7 @@ public final class SocialChatDispatcher {
         Set<FPlayer> receivers = new LinkedHashSet<>();
         for (UUID memberUuid : channel.members().keySet()) {
             FPlayer member = players.getFPlayer(memberUuid);
-            if (!member.isUnknown() && member.isOnline() && !isIgnoredBy(member, senderPlayer)) {
+            if (isLocalPlayer(member) && !isIgnoredBy(member, senderPlayer)) {
                 receivers.add(member);
             }
         }
@@ -271,7 +343,7 @@ public final class SocialChatDispatcher {
         Set<UUID> friends = core.friends().getCachedFriendUuids(playerUuid);
         for (UUID friendUuid : friends) {
             FPlayer friend = players.getFPlayer(friendUuid);
-            if (friend.isUnknown() || !friend.isOnline()) continue;
+            if (!isLocalPlayer(friend)) continue;
             boolean notifyEnabled = core.friends().getCachedSettings(friendUuid)
                     .map(s -> s.friendNotifyEnabled())
                     .orElse(true);

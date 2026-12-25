@@ -202,8 +202,10 @@ final class ChannelCommandHandler {
                 case SUCCESS -> {
                     support.sender.sendSystem(actor, loc -> loc.channel().invited(),
                             Map.of("target", target.name(), "channel", res.channel().name()));
-                    support.sender.sendNotify(target, loc -> loc.channel().inviteReceived(),
-                            Map.of("sender", actor.name(), "channel", res.channel().name()));
+                    if (support.isLocalPlayer(target)) {
+                        support.sender.sendNotify(target, loc -> loc.channel().inviteReceived(),
+                                Map.of("sender", actor.name(), "channel", res.channel().name()));
+                    }
                 }
                 case NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", channelName));
                 case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
@@ -232,7 +234,7 @@ final class ChannelCommandHandler {
                     support.sender.sendSystem(actor, loc -> loc.channel().kicked(),
                             Map.of("target", resolvedName, "channel", res.channel().name()));
                     FPlayer kicked = support.fPlayerService.getFPlayer(targetUuid);
-                    if (!kicked.isUnknown() && kicked.isOnline()) {
+                    if (support.isLocalPlayer(kicked)) {
                         support.sender.sendNotify(kicked, loc -> loc.channel().kicked(),
                                 Map.of("target", kicked.name(), "channel", res.channel().name()));
                     }
@@ -265,7 +267,7 @@ final class ChannelCommandHandler {
                     Map<String, String> params = Map.of("target", resolvedName, "channel", res.channel().name());
                     support.sender.sendSystem(actor, msg, params);
                     FPlayer target = support.fPlayerService.getFPlayer(targetUuid);
-                    if (!target.isUnknown() && target.isOnline()) {
+                    if (support.isLocalPlayer(target)) {
                         support.sender.sendNotify(target, msg, params);
                     }
                 }
