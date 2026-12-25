@@ -10,6 +10,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -36,6 +37,7 @@ class SyncMessageCodecTest {
                 new SyncMessage.PartyDisbanded("srv-1", id, a),
                 new SyncMessage.PartyInviteSent("srv-1", id, a, "Alice", b, 77777L),
                 new SyncMessage.PartyChat("srv-1", id, a, "Alice", "go go go"),
+                new SyncMessage.PartyNotice("srv-1", id, Set.of(a, b), SyncMessage.PartyNoticeKind.JOINED, "Bob"),
                 new SyncMessage.ChannelInvalidated("srv-1", "trade", false),
                 new SyncMessage.ChannelInviteSent("srv-1", id, "Secret", a, "Alice", b, 66666L),
                 new SyncMessage.ChannelChat("srv-1", "Trade", "TRD", a, "Alice", "WTB beacon")

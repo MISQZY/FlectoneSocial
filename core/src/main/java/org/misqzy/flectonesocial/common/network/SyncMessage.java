@@ -2,6 +2,7 @@ package org.misqzy.flectonesocial.common.network;
 
 import org.misqzy.flectonesocial.common.domain.Party;
 
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -17,9 +18,22 @@ public sealed interface SyncMessage permits
         SyncMessage.PartyDisbanded,
         SyncMessage.PartyInviteSent,
         SyncMessage.PartyChat,
+        SyncMessage.PartyNotice,
         SyncMessage.ChannelInvalidated,
         SyncMessage.ChannelInviteSent,
         SyncMessage.ChannelChat {
+
+    enum PartyNoticeKind {
+        JOINED,
+        LEFT,
+        KICKED,
+        DISBANDED,
+        LEADER_TRANSFERRED,
+        PROMOTED,
+        DEMOTED,
+        OPENED,
+        CLOSED
+    }
 
     String originServer();
 
@@ -40,6 +54,13 @@ public sealed interface SyncMessage permits
     record PartyInviteSent(String originServer, UUID partyId, UUID inviterUuid, String inviterName, UUID targetUuid, long expiresAtMillis) implements SyncMessage {}
 
     record PartyChat(String originServer, UUID partyId, UUID senderUuid, String senderName, String message) implements SyncMessage {}
+
+    record PartyNotice(String originServer, UUID partyId, Set<UUID> recipients, PartyNoticeKind kind, String subject) implements SyncMessage {
+        public PartyNotice {
+            recipients = recipients == null ? Set.of() : Set.copyOf(recipients);
+            subject = subject == null ? "" : subject;
+        }
+    }
 
     record ChannelInvalidated(String originServer, String normalizedChannelName, boolean deleted) implements SyncMessage {}
 

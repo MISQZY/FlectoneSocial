@@ -10,7 +10,9 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -35,6 +37,7 @@ public final class SyncMessageCodec {
     private static final byte TYPE_CHANNEL_INVALIDATED = 10;
     private static final byte TYPE_CHANNEL_CHAT = 11;
     private static final byte TYPE_CHANNEL_INVITE = 12;
+    private static final byte TYPE_PARTY_NOTICE = 13;
 
     private SyncMessageCodec() {}
 
@@ -110,6 +113,15 @@ public final class SyncMessageCodec {
             writeUuid(out, m.senderUuid());
             out.writeUTF(safe(m.senderName()));
             out.writeUTF(safe(m.message()));
+        } else if (message instanceof SyncMessage.PartyNotice m) {
+            out.writeByte(TYPE_PARTY_NOTICE);
+            writeUuid(out, m.partyId());
+            out.writeUTF(m.kind().name());
+            out.writeUTF(safe(m.subject()));
+            out.writeInt(m.recipients().size());
+            for (UUID recipient : m.recipients()) {
+                writeUuid(out, recipient);
+            }
         } else if (message instanceof SyncMessage.ChannelInvalidated m) {
             out.writeByte(TYPE_CHANNEL_INVALIDATED);
             out.writeUTF(safe(m.normalizedChannelName()));
@@ -181,6 +193,20 @@ public final class SyncMessageCodec {
                         origin, readUuid(in), readUuid(in), in.readUTF(), readUuid(in), in.readLong());
                 case TYPE_PARTY_CHAT -> new SyncMessage.PartyChat(
                         origin, readUuid(in), readUuid(in), in.readUTF(), in.readUTF());
+                case TYPE_PARTY_NOTICE -> {
+                    UUID partyId = readUuid(in);
+                    SyncMessage.PartyNoticeKind kind = SyncMessage.PartyNoticeKind.valueOf(in.readUTF());
+                    String subject = in.readUTF();
+                    int count = in.readInt();
+                    if (count < 0 || count > MAX_PARTY_MEMBERS) {
+                        throw new IOException("Invalid party notice recipient count in sync packet: " + count);
+                    }
+                    Set<UUID> recipients = new LinkedHashSet<>(count);
+                    for (int i = 0; i < count; i++) {
+                        recipients.add(readUuid(in));
+                    }
+                    yield new SyncMessage.PartyNotice(origin, partyId, recipients, kind, subject);
+                }
                 case TYPE_CHANNEL_INVALIDATED -> new SyncMessage.ChannelInvalidated(
                         origin, in.readUTF(), in.readBoolean());
                 case TYPE_CHANNEL_INVITE -> new SyncMessage.ChannelInviteSent(
