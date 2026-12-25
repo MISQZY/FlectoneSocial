@@ -23,7 +23,16 @@ final class AdminCommandHandler {
         String action = SocialCommandSupport.lower(rawAction);
         if ("reload".equals(action)) {
             support.runAsync(() -> {
-                reloadAction.run();
+                try {
+                    reloadAction.run();
+                } catch (RuntimeException e) {
+                    support.sender.sendSystem(actor, SocialLocalization::storageError, Map.of());
+                    return;
+                }
+                if (support.core.isClosed() || !support.addonConfig.get().enable()) {
+                    support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                    return;
+                }
                 support.sender.sendSystem(actor, SocialLocalization::reloaded,
                         Map.of("storage", support.core.storage().type().name()));
             });
@@ -36,7 +45,8 @@ final class AdminCommandHandler {
         support.runAsync(() -> {
             SocialLocalization loc = support.sender.localization(actor);
             boolean dbOk = support.core.storage().testConnection();
-            boolean proxyActive = support.proxyRegistry != null && support.proxyRegistry.hasEnabledProxy();
+            boolean proxyActive = support.core.featureConfig().proxySyncEnabled()
+                    && support.proxyRegistry != null && support.proxyRegistry.hasEnabledProxy();
             support.sender.sendSystem(actor, SocialLocalization::statusFormat,
                     Map.of(
                             "version", BuildVersion.VERSION,

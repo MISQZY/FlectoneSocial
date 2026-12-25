@@ -10,8 +10,10 @@ import net.flectone.pulse.pipeline.MessagePipeline;
 import net.flectone.pulse.platform.registry.ProxyRegistry;
 import net.flectone.pulse.service.FPlayerService;
 import net.flectone.pulse.service.SocialService;
+import org.misqzy.flectonesocial.addon.bridge.NetworkPresenceCache;
 import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
 import org.misqzy.flectonesocial.addon.bridge.PulseMessageSender;
+import org.misqzy.flectonesocial.addon.bridge.PulsePlayerLookup;
 import org.misqzy.flectonesocial.addon.bridge.SocialChatDispatcher;
 import org.misqzy.flectonesocial.addon.bridge.VoiceBridge;
 import org.misqzy.flectonesocial.addon.config.SocialAddonConfig;
@@ -30,7 +32,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.Function;
+import java.util.function.Consumer;
 
 /**
  * Shared command services, chat mode synchronization, pagination, and formatting helpers.
@@ -48,6 +50,7 @@ final class SocialCommandSupport {
     final AddonConfig<SocialAddonConfig> addonConfig;
     final AddonConfig<SocialCommandConfig> commandConfig;
     final AddonConfig<SocialPermissionConfig> permissionConfig;
+    final NetworkPresenceCache presenceCache;
 
     SocialCommandSupport(SocialCore core, PulseMessageSender sender, SocialChatDispatcher chatDispatcher,
                          FPlayerService fPlayerService, SocialService pulseSocialService,
@@ -55,7 +58,8 @@ final class SocialCommandSupport {
                          MessagePipeline pipeline,
                          AddonConfig<SocialAddonConfig> addonConfig,
                          AddonConfig<SocialCommandConfig> commandConfig,
-                         AddonConfig<SocialPermissionConfig> permissionConfig) {
+                         AddonConfig<SocialPermissionConfig> permissionConfig,
+                         NetworkPresenceCache presenceCache) {
         this.core = core;
         this.sender = sender;
         this.chatDispatcher = chatDispatcher;
@@ -67,21 +71,33 @@ final class SocialCommandSupport {
         this.addonConfig = addonConfig;
         this.commandConfig = commandConfig;
         this.permissionConfig = permissionConfig;
+        this.presenceCache = presenceCache;
     }
 
     void runAsync(Runnable task) {
-        core.platform().scheduler().runAsync(task);
+        if (core.isClosed()) return;
+        core.platform().scheduler().runAsync(() -> {
+            if (core.isClosed()) return;
+            task.run();
+        });
     }
 
-    /** Resolves a player's live online status across the proxy (falls back to DB if local cache is stale). */
+    /** Resolves a player's live online status across the proxy (with short-TTL cached DB fallback). */
     FPlayer resolveLivePlayer(UUID uuid) {
-        FPlayer fp = fPlayerService.getFPlayer(uuid);
-        if (fp != null && !fp.isUnknown() && fp.isOnline()) return fp;
-        if (proxyRegistry != null && proxyRegistry.hasEnabledProxy()) {
-            FPlayer dbFp = fPlayerService.getFPlayerFromDatabase(uuid);
-            if (dbFp != null && !dbFp.isUnknown()) return dbFp;
-        }
-        return fp;
+        return PulsePlayerLookup.resolveLivePlayer(fPlayerService, proxyRegistry, presenceCache, uuid);
+    }
+
+    /** Resolves a target player UUID asynchronously and sends {@code playerNotFound} if unresolved. */
+    void withResolvedTarget(FPlayer actor, String targetName, Consumer<UUID> action) {
+        if (actor.isConsole()) return;
+        runAsync(() -> {
+            UUID targetUuid = resolveUuid(targetName).orElse(null);
+            if (targetUuid == null) {
+                sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                return;
+            }
+            action.accept(targetUuid);
+        });
     }
 
     boolean isPulseChatActive(FPlayer actor, String pulseChatName, boolean fallback) {
@@ -124,13 +140,14 @@ final class SocialCommandSupport {
     void clearChannelChatForMember(UUID memberUuid, String channelName) {
         String resolvedName = core.friends().resolveName(memberUuid);
         SocialSettings settings = core.friends().getSettings(memberUuid, resolvedName);
-        boolean matchesChannel = channelName.equalsIgnoreCase(settings.activeChannelName());
-        if (matchesChannel) {
-            ChatMode nextMode = settings.chatMode() == ChatMode.CHANNEL ? ChatMode.DEFAULT : settings.chatMode();
-            core.friends().setChatMode(memberUuid, resolvedName, nextMode, null);
+        if (!channelName.equalsIgnoreCase(settings.activeChannelName())) {
+            return;
         }
+        ChatMode nextMode = settings.chatMode() == ChatMode.CHANNEL ? ChatMode.DEFAULT : settings.chatMode();
+        core.friends().setChatMode(memberUuid, resolvedName, nextMode, null);
+        if (pulseSocialService == null) return;
         FPlayer fp = fPlayerService.getFPlayer(memberUuid);
-        if (fp != null && !fp.isUnknown() && pulseSocialService != null && matchesChannel) {
+        if (fp != null && !fp.isUnknown()) {
             String current = pulseSocialService.getSetting(fp, SettingText.CHAT_NAME);
             if (PulseChatRegistrar.CHAT_CHANNEL.equalsIgnoreCase(current)) {
                 pulseSocialService.saveSetting(fp, SettingText.CHAT_NAME, null);
@@ -220,14 +237,11 @@ final class SocialCommandSupport {
     }
 
     boolean canSee(FPlayer viewer, FPlayer target) {
-        if (target == null || target.isUnknown()) return false;
-        if (!core.featureConfig().respectVanish() || pulseSocialService == null || viewer == null) return true;
-        return pulseSocialService.canSeeVanished(target, viewer);
+        return PulsePlayerLookup.canSee(pulseSocialService, core.featureConfig().respectVanish(), viewer, target);
     }
 
-    FPlayer resolvePlayer(String name) {
-        FPlayer fp = fPlayerService.getFPlayer(name);
-        return (fp == null || fp.isUnknown()) ? null : fp;
+    boolean isIgnoredBy(FPlayer target, FPlayer actor) {
+        return PulsePlayerLookup.isIgnoredBy(pulseSocialService, core.featureConfig().respectIgnores(), target, actor);
     }
 
     /**
@@ -235,18 +249,7 @@ final class SocialCommandSupport {
      * so invites work reliably when the target is connected to another backend server.
      */
     FPlayer resolveLivePlayer(String name) {
-        FPlayer fp = fPlayerService.getFPlayer(name);
-        if (fp != null && !fp.isUnknown() && fp.isOnline()) return fp;
-        if (proxyRegistry != null && proxyRegistry.hasEnabledProxy()) {
-            UUID uuid = (fp != null && !fp.isUnknown())
-                    ? fp.uuid()
-                    : core.friends().resolveUuidByName(name).orElse(null);
-            if (uuid != null) {
-                FPlayer dbFp = fPlayerService.getFPlayerFromDatabase(uuid);
-                if (dbFp != null && !dbFp.isUnknown()) return dbFp;
-            }
-        }
-        return (fp == null || fp.isUnknown()) ? null : fp;
+        return PulsePlayerLookup.resolveLivePlayer(fPlayerService, proxyRegistry, core.friends(), name);
     }
 
     Optional<UUID> resolveUuid(String name) {

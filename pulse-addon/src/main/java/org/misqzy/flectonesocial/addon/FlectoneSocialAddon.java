@@ -29,6 +29,7 @@ import net.flectone.pulse.platform.registry.CommandRegistry;
 import net.flectone.pulse.platform.registry.ListenerRegistry;
 import net.flectone.pulse.platform.registry.PermissionRegistry;
 import net.flectone.pulse.platform.registry.ProxyRegistry;
+import net.flectone.pulse.platform.sender.CooldownSender;
 import net.flectone.pulse.platform.sender.MuteSender;
 import net.flectone.pulse.platform.sender.ProxySender;
 import net.flectone.pulse.scheduler.TaskScheduler;
@@ -36,11 +37,13 @@ import net.flectone.pulse.service.FPlayerService;
 import net.flectone.pulse.service.PlayerSwitchService;
 import net.flectone.pulse.service.SocialService;
 import org.jspecify.annotations.NonNull;
+import org.misqzy.flectonesocial.addon.bridge.NetworkPresenceCache;
 import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
 import org.misqzy.flectonesocial.addon.bridge.PulseLimitResolver;
 import org.misqzy.flectonesocial.addon.bridge.PulseLoggerBridge;
 import org.misqzy.flectonesocial.addon.bridge.PulseMessageSender;
 import org.misqzy.flectonesocial.addon.bridge.PulsePlatform;
+import org.misqzy.flectonesocial.addon.bridge.PulsePlayerLookup;
 import org.misqzy.flectonesocial.addon.bridge.PulseProxyMessenger;
 import org.misqzy.flectonesocial.addon.bridge.PulseScheduler;
 import org.misqzy.flectonesocial.addon.bridge.SocialChatDispatcher;
@@ -91,6 +94,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     private volatile SocialEventListener eventListener;
     private volatile LimitResolver customLimitResolver;
     private volatile VoiceBridge voiceBridge = VoiceBridge.NOOP;
+    private volatile Runnable onAddonReloaded = () -> {};
     private volatile FPlayerService activeFPlayerService;
     private volatile SocialService activePulseSocialService;
     private volatile PermissionChecker activePermissionChecker;
@@ -98,19 +102,21 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     private volatile LimitResolver pulseLimitResolver;
     private volatile boolean pulseReloadInProgress;
     private final AtomicBoolean reloadTrackerRegistered = new AtomicBoolean();
+    private final Object commandReloadLock = new Object();
 
-    private AddonConfig<SocialAddonConfig> addonConfig;
-    private AddonConfig<SocialMessageConfig> messageConfig;
-    private AddonConfig<SocialCommandConfig> commandConfig;
-    private AddonConfig<SocialPermissionConfig> permissionConfig;
-    private AddonLocalization<SocialLocalization> localization;
+    private volatile AddonConfig<SocialAddonConfig> addonConfig;
+    private volatile AddonConfig<SocialMessageConfig> messageConfig;
+    private volatile AddonConfig<SocialCommandConfig> commandConfig;
+    private volatile AddonConfig<SocialPermissionConfig> permissionConfig;
+    private volatile AddonLocalization<SocialLocalization> localization;
 
+    private final NetworkPresenceCache presenceCache = new NetworkPresenceCache();
     private LibbyDriverProvider driverProvider;
     private PulsePlatform pulsePlatform;
     private PulseProxyMessenger proxyMessenger;
     private PulseMessageSender messageSender;
-    private SocialCore core;
-    private SocialChatDispatcher chatDispatcher;
+    private volatile SocialCore core;
+    private volatile SocialChatDispatcher chatDispatcher;
     private PulseSocialListener socialListener;
     private SocialCommands commands;
     private Path resolvedDataDir;
@@ -176,6 +182,10 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         }
     }
 
+    public void setOnAddonReloaded(Runnable callback) {
+        this.onAddonReloaded = callback == null ? () -> {} : callback;
+    }
+
     @Override
     public void onLoad(@NonNull FlectonePulse flectonePulse) {
         if (customLogger == null) {
@@ -229,7 +239,6 @@ public final class FlectoneSocialAddon implements AddonInitializer {
                 fileFacade, permissionRegistry, addonConfig.get(), permissionConfig.get());
 
         resolvedDataDir = resolveDataDirectory(flectonePulse);
-        StorageConfig storageConfig = StorageConfigLoader.loadOrInstall(resolvedDataDir, logger);
         SocialFeatureConfig featureConfig = buildFeatureConfig(fileFacade);
 
         FPlayerService fPlayerService = flectonePulse.get(FPlayerService.class);
@@ -239,6 +248,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         this.activePulseSocialService = pulseSocialService;
         this.activePermissionChecker = permissionChecker;
         MuteSender muteSender = flectonePulse.get(MuteSender.class);
+        CooldownSender cooldownSender = tryGet(flectonePulse, CooldownSender.class);
         SpyModule spyModule = tryGet(flectonePulse, SpyModule.class);
         ProxyRegistry proxyRegistry = flectonePulse.get(ProxyRegistry.class);
         PlayerSwitchService playerSwitchService = tryGet(flectonePulse, PlayerSwitchService.class);
@@ -260,17 +270,12 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         }
         messageSender.attach(flectonePulse.get(MessageDispatcher.class), pipeline, chatModule);
 
-        java.util.function.Predicate<java.util.UUID> onlineCheck = uuid -> {
-            FPlayer fp = fPlayerService.getFPlayer(uuid);
-            if (fp != null && !fp.isUnknown() && fp.isOnline()) return true;
-            if (proxyRegistry != null && proxyRegistry.hasEnabledProxy()) {
-                FPlayer dbFp = fPlayerService.getFPlayerFromDatabase(uuid);
-                return dbFp != null && !dbFp.isUnknown() && dbFp.isOnline();
-            }
-            return false;
-        };
+        java.util.function.Predicate<java.util.UUID> onlineCheck =
+                uuid -> PulsePlayerLookup.isOnlineAcrossProxy(fPlayerService, proxyRegistry, presenceCache, uuid);
 
-        if (core == null) {
+        boolean existingCore = (core != null);
+        if (!existingCore) {
+            StorageConfig storageConfig = StorageConfigLoader.loadOrInstall(resolvedDataDir, logger);
             driverProvider = new LibbyDriverProvider(resolvedDataDir, logger);
             PlatformServerAdapter serverAdapter = flectonePulse.get(PlatformServerAdapter.class);
             PulseScheduler scheduler = new PulseScheduler(flectonePulse.get(TaskScheduler.class));
@@ -291,16 +296,16 @@ public final class FlectoneSocialAddon implements AddonInitializer {
             chatDispatcher = new SocialChatDispatcher(core, messageSender);
             chatDispatcher.setEventListener(eventListener);
             chatDispatcher.setVoiceBridge(voiceBridge);
-            core.setExternalSyncObserver(chatDispatcher::handleRemoteSync);
+            core.setExternalSyncObserver((msg, affected) -> chatDispatcher.handleRemoteSync(msg, affected));
         } else {
             pulsePlatform.setOnlineCheck(onlineCheck);
-            core.reload(storageConfig, featureConfig);
             chatDispatcher.setVoiceBridge(voiceBridge);
-            voiceBridge.onConfigReloaded();
         }
 
         PlatformPlayerAdapter platformPlayerAdapter = tryGet(flectonePulse, PlatformPlayerAdapter.class);
-        chatDispatcher.attach(fPlayerService, pulseSocialService, muteSender, spyModule, platformPlayerAdapter);
+        chatDispatcher.setPresenceCache(presenceCache);
+        chatDispatcher.attach(fPlayerService, pulseSocialService, muteSender, spyModule,
+                platformPlayerAdapter, cooldownSender);
 
         ListenerRegistry listeners = flectonePulse.get(ListenerRegistry.class);
         if (reloadTrackerRegistered.compareAndSet(false, true)) {
@@ -310,7 +315,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         if (socialListener != null) socialListener.deactivate();
         socialListener = new PulseSocialListener(
                 core, chatDispatcher, fPlayerService, pulseSocialService,
-                playerSwitchService, proxyRegistry, fileFacade, pipeline, () -> messageConfig.get());
+                playerSwitchService, proxyRegistry, fileFacade, pipeline, () -> messageConfig.get(), presenceCache);
         listeners.register(socialListener);
 
         CommandRegistry commandRegistry = flectonePulse.get(CommandRegistry.class);
@@ -324,35 +329,68 @@ public final class FlectoneSocialAddon implements AddonInitializer {
                 tryGet(flectonePulse, PlayerParser.class),
                 flectonePulse.get(SingleMessageParser.class),
                 flectonePulse.get(MessageParser.class),
-                addonConfig, commandConfig, permissionConfig,
-                () -> {
-                    try {
-                        fileFacade.reload();
-                    } catch (IOException | RuntimeException e) {
-                        PluginLog.warn(logger, "reloading FlectonePulse config files", e);
-                    }
-                    StorageConfig reloadedStorage = StorageConfigLoader.loadOrInstall(resolvedDataDir, logger);
-                    core.reload(reloadedStorage, buildFeatureConfig(fileFacade));
-                    core.channels().loadAllFromStorage();
-                    core.parties().loadAllFromStorage();
-                    voiceBridge.onConfigReloaded();
-                    for (FPlayer online : fPlayerService.getPlatformFPlayers()) {
-                        if (!online.isUnknown() && !online.isConsole()) {
-                            core.friends().loadPlayer(online.uuid(), online.name());
-                        }
-                    }
-                }
+                addonConfig, commandConfig, permissionConfig, presenceCache,
+                () -> reloadFromCommand(fileFacade, permissionRegistry, fPlayerService, logger)
         );
         commands.registerAll(commandRegistry);
 
-        // Populate online cache after startup or /flectonepulse reload
+        // Offload storage reload (on /flectonepulse reload) and online player cache population off main thread
         core.platform().scheduler().runAsync(() -> {
-            for (FPlayer online : fPlayerService.getPlatformFPlayers()) {
-                if (!online.isUnknown() && !online.isConsole()) {
-                    core.friends().loadPlayer(online.uuid(), online.name());
-                }
+            if (existingCore) {
+                StorageConfig reloadedStorage = StorageConfigLoader.loadOrInstall(resolvedDataDir, logger);
+                core.reload(reloadedStorage, featureConfig);
+                voiceBridge.onConfigReloaded();
             }
+            loadOnlinePlayers(fPlayerService);
         });
+    }
+
+    private void reloadFromCommand(FileFacade fileFacade, PermissionRegistry permissionRegistry,
+                                   FPlayerService fPlayerService, Logger logger) {
+        synchronized (commandReloadLock) {
+            SocialCore activeCore = this.core;
+            if (activeCore == null) return;
+            try {
+                fileFacade.reload();
+            } catch (IOException | RuntimeException e) {
+                PluginLog.warn(logger, "reloading FlectonePulse config files", e);
+            }
+            if (addonConfig != null && !addonConfig.get().enable()) {
+                presenceCache.clear();
+                activeCore.platform().scheduler().runSync(() -> {
+                    deactivateRuntime();
+                    shutdownCoreOnly();
+                    voiceBridge.onConfigReloaded();
+                    onAddonReloaded.run();
+                });
+                return;
+            }
+            activeCore.platform().scheduler().runSync(() -> {
+                registerPermissions(permissionRegistry);
+                PulseChatRegistrar.registerChats(
+                        fileFacade, permissionRegistry, addonConfig.get(), permissionConfig.get());
+            });
+
+            presenceCache.clear();
+            StorageConfig reloadedStorage = StorageConfigLoader.loadOrInstall(resolvedDataDir, logger);
+            boolean reconnected = activeCore.reload(reloadedStorage, buildFeatureConfig(fileFacade));
+            if (!reconnected) {
+                activeCore.channels().loadAllFromStorage();
+                activeCore.parties().loadAllFromStorage();
+            }
+            voiceBridge.onConfigReloaded();
+            onAddonReloaded.run();
+            loadOnlinePlayers(fPlayerService);
+        }
+    }
+
+    private void loadOnlinePlayers(FPlayerService fPlayerService) {
+        if (core == null || fPlayerService == null) return;
+        for (FPlayer online : fPlayerService.getPlatformFPlayers()) {
+            if (!online.isUnknown() && !online.isConsole()) {
+                core.friends().loadPlayer(online.uuid(), online.name());
+            }
+        }
     }
 
     @Override
@@ -366,6 +404,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
     }
 
     public void shutdownFully() {
+        pulseReloadInProgress = false;
         deactivateRuntime();
         shutdownCoreOnly();
         unregisterAddonConfigs();
@@ -373,6 +412,7 @@ public final class FlectoneSocialAddon implements AddonInitializer {
         activeFPlayerService = null;
         activePulseSocialService = null;
         activePermissionChecker = null;
+        presenceCache.clear();
     }
 
     private void deactivateRuntime() {

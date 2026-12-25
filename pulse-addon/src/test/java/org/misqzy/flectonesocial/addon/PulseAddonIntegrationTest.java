@@ -493,11 +493,28 @@ class PulseAddonIntegrationTest {
 
         List<String> friendToggles = manager.suggestionFactory().suggestImmediately(alice, "friend toggle ").list()
                 .stream().map(Suggestion::suggestion).toList();
-        assertEquals(List.of("requests", "notify", "party"), friendToggles);
+        assertEquals(List.of("requests", "notify", "party", "voice"), friendToggles);
+
+        // /friend toggle voice flips per-player autoJoinVoice setting
+        manager.commandExecutor().executeCommand(alice, "friend toggle voice").join();
+        assertEquals(Boolean.TRUE, core.friends().getCachedSettings(aliceId).orElseThrow().autoJoinVoice());
+        manager.commandExecutor().executeCommand(alice, "friend toggle voice").join();
+        assertEquals(Boolean.FALSE, core.friends().getCachedSettings(aliceId).orElseThrow().autoJoinVoice());
 
         List<String> channelInviteTargets = manager.suggestionFactory().suggestImmediately(alice, "channel invite Рынок ").list()
                 .stream().map(Suggestion::suggestion).toList();
         assertTrue(channelInviteTargets.contains("Рынок Bob"));
+
+        // /friend add -> tab-complete /friend cancel -> /friend cancel clears outgoing & incoming requests
+        manager.commandExecutor().executeCommand(alice, "friend add Bob").join();
+        assertEquals(1, core.friends().getCachedOutgoingRequests(aliceId).size());
+        List<String> cancelTargets = manager.suggestionFactory().suggestImmediately(alice, "friend cancel ").list()
+                .stream().map(Suggestion::suggestion).toList();
+        assertEquals(List.of("Bob"), cancelTargets);
+
+        manager.commandExecutor().executeCommand(alice, "friend cancel Bob").join();
+        assertTrue(core.friends().getCachedOutgoingRequests(aliceId).isEmpty());
+        assertTrue(core.friends().getCachedIncomingRequests(bobId).isEmpty());
     }
 
     @Test
@@ -633,6 +650,25 @@ class PulseAddonIntegrationTest {
         assertNull(pulseChatSetting.get());
         assertEquals(ChatMode.DEFAULT, core.friends().getCachedSettings(bobId).orElseThrow().chatMode());
         assertNull(core.friends().getCachedSettings(bobId).orElseThrow().activeChannelName());
+
+        // Remote PartyUpdated with no removed members must NOT trigger voiceBridge.onPartyMemberLeft for unrelated players
+        AtomicInteger voiceLeftCalls = new AtomicInteger();
+        chatDispatcher.setVoiceBridge(new org.misqzy.flectonesocial.addon.bridge.VoiceBridge() {
+            @Override public void onPartyMemberLeft(UUID playerUuid, UUID partyId) {
+                voiceLeftCalls.incrementAndGet();
+            }
+        });
+        UUID leaderId = UUID.randomUUID();
+        var party = new org.misqzy.flectonesocial.common.domain.Party(
+                UUID.randomUUID(), "Other", leaderId, false, System.currentTimeMillis(),
+                Map.of(leaderId, new org.misqzy.flectonesocial.common.domain.PartyMember(
+                        leaderId, "Leader", org.misqzy.flectonesocial.common.domain.PartyRole.LEADER, System.currentTimeMillis())));
+        chatDispatcher.handleRemoteSync(new SyncMessage.PartyUpdated("srv-other", party), Set.of());
+        assertEquals(0, voiceLeftCalls.get());
+
+        // When Bob IS in removedMembers, voiceBridge.onPartyMemberLeft is called strictly for Bob
+        chatDispatcher.handleRemoteSync(new SyncMessage.PartyUpdated("srv-other", party), Set.of(bobId));
+        assertEquals(1, voiceLeftCalls.get());
     }
 
     @Test
@@ -731,6 +767,143 @@ class PulseAddonIntegrationTest {
         manager.commandExecutor().executeCommand(alice, "party invite Bob").join();
         assertEquals(1, core.parties().getInvitesFor(remoteBobId).size());
         assertEquals(aliceId, voiceAutoJoinedPlayer.get());
+    }
+
+    @Test
+    void ignoredTargetRejectsFriendRequestsPartyInvitesAndChannelInvites() {
+        UUID aliceId = UUID.randomUUID();
+        UUID bobId = UUID.randomUUID();
+        FPlayer alice = fakePlayer(aliceId, "Alice", true);
+        FPlayer bob = fakePlayer(bobId, "Bob", true);
+        core.friends().loadPlayer(aliceId, "Alice");
+        core.friends().loadPlayer(bobId, "Bob");
+        core.channels().createChannel(aliceId, "Alice", "Trade", "TRD", null, false);
+
+        FPlayerService players = proxy(FPlayerService.class, (m, args) -> switch (m.getName()) {
+            case "getFPlayer" -> {
+                if ("Alice".equals(args[0]) || aliceId.equals(args[0])) yield alice;
+                if ("Bob".equals(args[0]) || bobId.equals(args[0])) yield bob;
+                yield FPlayer.UNKNOWN;
+            }
+            default -> null;
+        });
+        // Bob ignores Alice in FlectonePulse /ignore
+        net.flectone.pulse.service.SocialService pulseSocial = proxy(net.flectone.pulse.service.SocialService.class, (m, args) -> {
+            if ("isIgnored".equals(m.getName()) && args.length >= 2
+                    && args[0] instanceof FPlayer target && args[1] instanceof FPlayer sender) {
+                return bobId.equals(target.uuid()) && aliceId.equals(sender.uuid());
+            }
+            if ("canSeeVanished".equals(m.getName())) return true;
+            return null;
+        });
+
+        ProxyRegistry proxyRegistry = proxy(ProxyRegistry.class, (m, args) -> false);
+        PermissionChecker checker = proxy(PermissionChecker.class, (m, args) -> "check".equals(m.getName()));
+        MessageDispatcher dispatcher = proxy(MessageDispatcher.class, (m, args) -> null);
+        MessagePipeline pipeline = proxy(MessagePipeline.class, (m, args) -> TagResolver.empty());
+
+        AddonConfig<SocialAddonConfig> addonCfg = fakeAddonConfig(new SocialAddonConfig(true, true, null, null, null, null, null, null));
+        AddonConfig<SocialMessageConfig> msgCfg = fakeAddonConfig(new SocialMessageConfig(true, null, null, null));
+        AddonConfig<SocialCommandConfig> cmdCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
+        AddonConfig<SocialPermissionConfig> permCfg = fakeAddonConfig(new SocialPermissionConfig(null, null, null, null, null));
+        @SuppressWarnings("unchecked")
+        AddonLocalization<SocialLocalization> loc = (AddonLocalization<SocialLocalization>) proxy(AddonLocalization.class, (m, args) -> null);
+
+        PulseMessageSender messageSender = new PulseMessageSender(msgCfg, cmdCfg, loc);
+        messageSender.attach(dispatcher, pipeline, null);
+        SocialChatDispatcher chatDispatcher = new SocialChatDispatcher(core, messageSender);
+        chatDispatcher.attach(players, pulseSocial, null, null);
+
+        StringParser<FPlayer> cloudSingle = new StringParser<>(StringParser.StringMode.SINGLE);
+        StringParser<FPlayer> cloudGreedy = new StringParser<>(StringParser.StringMode.GREEDY);
+        CommandManager<FPlayer> manager = new CommandManager<>(
+                ExecutionCoordinator.simpleCoordinator(),
+                CommandRegistrationHandler.nullCommandRegistrationHandler()) {
+            @Override public boolean hasPermission(FPlayer sender, String permission) { return true; }
+        };
+        CommandRegistry registry = proxy(CommandRegistry.class, (m, args) -> {
+            if ("registerCommand".equals(m.getName())) {
+                @SuppressWarnings("unchecked")
+                var fn = (java.util.function.Function<CommandManager<FPlayer>, Command.Builder<FPlayer>>) args[0];
+                manager.command(fn.apply(manager).build());
+            }
+            return null;
+        });
+
+        SocialCommands commands = new SocialCommands(
+                core, messageSender, chatDispatcher, players, pulseSocial, proxyRegistry, checker, pipeline,
+                null, null, cloudSingle::parse, cloudGreedy::parse, addonCfg, cmdCfg, permCfg, () -> {});
+        commands.registerAll(registry);
+
+        manager.commandExecutor().executeCommand(alice, "friend add Bob").join();
+        assertTrue(core.friends().getIncomingRequests(bobId).isEmpty());
+
+        manager.commandExecutor().executeCommand(alice, "party invite Bob").join();
+        assertTrue(core.parties().getInvitesFor(bobId).isEmpty());
+        assertTrue(core.parties().getPartyOf(aliceId).isEmpty());
+
+        manager.commandExecutor().executeCommand(alice, "channel invite Trade Bob").join();
+        assertTrue(core.channels().getInvitesFor(bobId).isEmpty());
+    }
+
+    @Test
+    void socialChatEnforcesNativeCooldownAndNullReceiver() {
+        UUID aliceId = UUID.randomUUID();
+        FPlayer alice = fakePlayer(aliceId, "Alice", true);
+        core.friends().loadPlayer(aliceId, "Alice");
+        core.parties().createParty(aliceId, "Alice", "Solo");
+
+        FPlayerService players = proxy(FPlayerService.class, (m, args) ->
+                "getFPlayer".equals(m.getName()) && aliceId.equals(args[0]) ? alice : FPlayer.UNKNOWN);
+
+        var partyChatType = new net.flectone.pulse.config.Message.Chat.Type(
+                true, true, net.flectone.pulse.model.value.Range.get(net.flectone.pulse.model.value.Range.Type.PROXY),
+                10, "@p",
+                new net.flectone.pulse.config.Message.Chat.Type.NullReceiver(true, net.flectone.pulse.model.value.Destination.EMPTY_CHAT),
+                net.flectone.pulse.model.value.Destination.EMPTY_CHAT,
+                new net.flectone.pulse.model.value.Cooldown(true, 10L),
+                net.flectone.pulse.model.value.Sound.DEFAULT
+        );
+        var chatCfg = new net.flectone.pulse.config.Message.Chat(true, null, null, Map.of("party", partyChatType));
+        var chatLoc = new net.flectone.pulse.config.Localization.Message.Chat("", "Nobody heard you", Map.of("party", "<message>"));
+        net.flectone.pulse.module.message.chat.ChatModule chatModule = proxy(net.flectone.pulse.module.message.chat.ChatModule.class, (m, args) -> switch (m.getName()) {
+            case "config" -> chatCfg;
+            case "localization" -> chatLoc;
+            default -> null;
+        });
+
+        List<String> dispatchedMessages = new java.util.ArrayList<>();
+        MessageDispatcher dispatcher = proxy(MessageDispatcher.class, (m, args) -> {
+            if ("dispatch".equals(m.getName()) && args.length >= 1 && args[0] instanceof EventMetadata meta) {
+                dispatchedMessages.add(meta.resolveMessageContext(alice).message());
+            }
+            return null;
+        });
+
+        AtomicBoolean onCooldown = new AtomicBoolean(true);
+        net.flectone.pulse.platform.sender.CooldownSender cooldownSender = proxy(
+                net.flectone.pulse.platform.sender.CooldownSender.class,
+                (m, args) -> "sendIfCooldown".equals(m.getName()) ? onCooldown.get() : null);
+
+        AddonConfig<SocialMessageConfig> msgCfg = fakeAddonConfig(new SocialMessageConfig(true, null, null, null));
+        AddonConfig<SocialCommandConfig> cmdCfg = fakeAddonConfig(new SocialCommandConfig(true, null, null, null, null));
+        @SuppressWarnings("unchecked")
+        AddonLocalization<SocialLocalization> loc = (AddonLocalization<SocialLocalization>) proxy(AddonLocalization.class, (m, args) -> null);
+
+        PulseMessageSender messageSender = new PulseMessageSender(msgCfg, cmdCfg, loc);
+        messageSender.attach(dispatcher, null, chatModule);
+        SocialChatDispatcher chatDispatcher = new SocialChatDispatcher(core, messageSender);
+        chatDispatcher.attach(players, null, null, null, null, cooldownSender);
+
+        // 1. Blocked by cooldown -> returns false, dispatches nothing
+        assertFalse(chatDispatcher.sendPartyChat(alice, "spam"));
+        assertTrue(dispatchedMessages.isEmpty());
+
+        // 2. Cooldown passed, solo party -> delivers chat + dispatches native null_receiver notice
+        onCooldown.set(false);
+        assertTrue(chatDispatcher.sendPartyChat(alice, "hello echo"));
+        assertEquals(2, dispatchedMessages.size());
+        assertEquals("Nobody heard you", dispatchedMessages.get(1));
     }
 
     private static FPlayer fakePlayer(UUID uuid, String name, boolean online) {

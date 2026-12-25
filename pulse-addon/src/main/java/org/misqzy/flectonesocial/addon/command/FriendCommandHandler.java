@@ -1,6 +1,5 @@
 package org.misqzy.flectonesocial.addon.command;
 
-import net.flectone.pulse.library.adventure.text.minimessage.tag.resolver.TagResolver;
 import net.flectone.pulse.model.entity.FPlayer;
 import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
 import org.misqzy.flectonesocial.addon.bridge.PulseMessageSender;
@@ -50,15 +49,19 @@ final class FriendCommandHandler {
                 if (arg1 == null) support.sendUsage(actor, root + " deny", root + " deny <player>");
                 else handleDeny(actor, arg1);
             }
+            case "cancel" -> {
+                if (arg1 == null) support.sendUsage(actor, root + " cancel", root + " cancel <player>");
+                else handleCancel(actor, arg1);
+            }
             case "remove" -> {
                 if (arg1 == null) support.sendUsage(actor, root + " remove", root + " remove <player>");
                 else handleRemove(actor, arg1);
             }
             case "list" -> handleList(actor, root, SocialCommandSupport.parsePageOrInvalid(arg1));
             case "requests" -> handleRequests(actor, root, SocialCommandSupport.parsePageOrInvalid(arg1));
-            case "toggle" -> handleToggle(actor, arg1 != null ? arg1 : "requests");
+            case "toggle" -> handleToggle(actor, root, arg1 != null ? arg1 : "requests");
             case "chat" -> handleChat(actor, SocialCommandSupport.joinArgs(arg1, rest));
-            default -> support.sendUsage(actor, root, root + " <add|accept|deny|remove|list|requests|toggle|chat>");
+            default -> support.sendUsage(actor, root, root + " <add|accept|deny|cancel|remove|list|requests|toggle|chat>");
         }
     }
 
@@ -68,6 +71,10 @@ final class FriendCommandHandler {
             FPlayer target = support.resolveLivePlayer(targetName);
             if (target == null) {
                 support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
+                return;
+            }
+            if (support.isIgnoredBy(target, actor)) {
+                support.sender.sendSystem(actor, SocialLocalization::targetIgnoring, Map.of("target", target.name()));
                 return;
             }
             var res = support.core.friends().sendRequest(actor.uuid(), actor.name(), target.uuid(), target.name());
@@ -97,13 +104,7 @@ final class FriendCommandHandler {
     }
 
     private void handleAccept(FPlayer actor, String targetName) {
-        if (actor.isConsole()) return;
-        support.runAsync(() -> {
-            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
-            if (targetUuid == null) {
-                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
-                return;
-            }
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
             var res = support.core.friends().acceptRequest(actor.uuid(), actor.name(), targetUuid);
             String resolvedName = support.core.friends().resolveName(targetUuid);
             switch (res.status()) {
@@ -117,6 +118,7 @@ final class FriendCommandHandler {
                 case ALREADY_FRIENDS -> support.sender.sendSystem(actor, loc -> loc.friend().alreadyFriends(), Map.of("target", resolvedName));
                 case REQUEST_NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.friend().requestNotFound(), Map.of("target", resolvedName));
                 case MAX_FRIENDS_REACHED, TARGET_MAX_FRIENDS_REACHED -> support.sender.sendSystem(actor, loc -> loc.friend().maxReached(), Map.of());
+                case SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.friend().selfError(), Map.of());
                 case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
                 case STORAGE_ERROR -> support.sender.sendSystem(actor, SocialLocalization::storageError, Map.of());
                 default -> {}
@@ -125,13 +127,7 @@ final class FriendCommandHandler {
     }
 
     private void handleDeny(FPlayer actor, String targetName) {
-        if (actor.isConsole()) return;
-        support.runAsync(() -> {
-            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
-            if (targetUuid == null) {
-                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
-                return;
-            }
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
             String resolvedName = support.core.friends().resolveName(targetUuid);
             var res = support.core.friends().denyRequest(actor.uuid(), targetUuid);
             if (res.status() == FriendService.ActionStatus.SUCCESS) {
@@ -142,20 +138,29 @@ final class FriendCommandHandler {
         });
     }
 
-    private void handleRemove(FPlayer actor, String targetName) {
-        if (actor.isConsole()) return;
-        support.runAsync(() -> {
-            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
-            if (targetUuid == null) {
-                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
-                return;
+    private void handleCancel(FPlayer actor, String targetName) {
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
+            String resolvedName = support.core.friends().resolveName(targetUuid);
+            var res = support.core.friends().cancelRequest(actor.uuid(), targetUuid);
+            switch (res.status()) {
+                case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.friend().requestCancelled(), Map.of("target", resolvedName));
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                case SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.friend().selfError(), Map.of());
+                default -> support.sender.sendSystem(actor, loc -> loc.friend().requestNotFound(), Map.of("target", resolvedName));
             }
+        });
+    }
+
+    private void handleRemove(FPlayer actor, String targetName) {
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
             String resolvedName = support.core.friends().resolveName(targetUuid);
             var res = support.core.friends().removeFriend(actor.uuid(), targetUuid);
-            if (res.status() == FriendService.ActionStatus.SUCCESS) {
-                support.sender.sendSystem(actor, loc -> loc.friend().removed(), Map.of("target", resolvedName));
-            } else if (res.status() == FriendService.ActionStatus.NOT_FRIENDS) {
-                support.sender.sendSystem(actor, loc -> loc.friend().notFriends(), Map.of("target", resolvedName));
+            switch (res.status()) {
+                case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.friend().removed(), Map.of("target", resolvedName));
+                case NOT_FRIENDS -> support.sender.sendSystem(actor, loc -> loc.friend().notFriends(), Map.of("target", resolvedName));
+                case SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.friend().selfError(), Map.of());
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                default -> {}
             }
         });
     }
@@ -182,38 +187,27 @@ final class FriendCommandHandler {
             entries.sort(Comparator.comparing(FriendEntry::online).reversed()
                     .thenComparing(FriendEntry::name, String.CASE_INSENSITIVE_ORDER));
 
-            int perPage = support.commandConfig.get().safeFriend().safePerPage();
-            int countPage = Math.max(1, (int) Math.ceil((double) entries.size() / perPage));
-            if (page < 1 || page > countPage) {
-                support.sender.sendSystem(actor, SocialLocalization::nullPage, Map.of());
-                return;
-            }
-
             SocialLocalization loc = support.sender.localization(actor);
-            List<FriendEntry> slice = entries.subList((page - 1) * perPage, Math.min(entries.size(), page * perPage));
-
-            StringBuilder sb = new StringBuilder();
-            sb.append(PulseMessageSender.applyPlaceholders(
+            String header = PulseMessageSender.applyPlaceholders(
                     loc.friend().listHeader(),
                     Map.of("online", String.valueOf(onlineCount), "count", String.valueOf(entries.size()))
-            )).append("<br>");
-
-            TagResolver resolvers = TagResolver.empty();
-            for (int i = 0; i < slice.size(); i++) {
-                FriendEntry entry = slice.get(i);
-                String template = entry.online() ? loc.friend().listLineOnline() : loc.friend().listLineOffline();
-                String statusSymbol = entry.online() ? loc.labels().onlineSymbol() : loc.labels().offlineSymbol();
-                String line = PulseMessageSender.applyPlaceholders(
-                        template,
-                        Map.of("name", entry.name()),
-                        Map.of("status", statusSymbol)
-                ).replace("<target", "<target_" + i);
-                sb.append(line).append("<br>");
-                resolvers = TagResolver.resolver(resolvers, support.targetTagFor(actor, i, entry.uuid(), entry.name()));
-            }
-
-            sb.append(SocialCommandSupport.formatFooter(loc.friend().listFooter(), "/" + root + " list", page, countPage));
-            support.sender.sendFormatted(actor, sb.toString(), resolvers);
+            );
+            PaginatedListRenderer.send(
+                    support, actor, entries, page,
+                    support.commandConfig.get().safeFriend().safePerPage(),
+                    header, loc.friend().listFooter(), "/" + root + " list",
+                    (i, entry) -> {
+                        String template = entry.online() ? loc.friend().listLineOnline() : loc.friend().listLineOffline();
+                        String statusSymbol = entry.online() ? loc.labels().onlineSymbol() : loc.labels().offlineSymbol();
+                        String line = PulseMessageSender.applyPlaceholders(
+                                template,
+                                Map.of("name", entry.name()),
+                                Map.of("status", statusSymbol)
+                        ).replace("<target", "<target_" + i);
+                        return new PaginatedListRenderer.RenderedLine(
+                                line, support.targetTagFor(actor, i, entry.uuid(), entry.name()));
+                    }
+            );
         });
     }
 
@@ -236,66 +230,73 @@ final class FriendCommandHandler {
                 entries.add(new RequestEntry(r.targetUuid(), r.targetName(), false));
             }
 
-            int perPage = support.commandConfig.get().safeFriend().safePerPage();
-            int countPage = Math.max(1, (int) Math.ceil((double) entries.size() / perPage));
-            if (page < 1 || page > countPage) {
-                support.sender.sendSystem(actor, SocialLocalization::nullPage, Map.of());
-                return;
-            }
-
             SocialLocalization loc = support.sender.localization(actor);
-            List<RequestEntry> slice = entries.subList((page - 1) * perPage, Math.min(entries.size(), page * perPage));
-
-            StringBuilder sb = new StringBuilder();
-            sb.append(PulseMessageSender.applyPlaceholders(
+            String header = PulseMessageSender.applyPlaceholders(
                     loc.friend().requestsHeader(),
                     Map.of("count", String.valueOf(entries.size()))
-            )).append("<br>");
-
-            TagResolver resolvers = TagResolver.empty();
-            for (int i = 0; i < slice.size(); i++) {
-                RequestEntry entry = slice.get(i);
-                String template = entry.incoming()
-                        ? loc.friend().requestsLineIncoming()
-                        : loc.friend().requestsLineOutgoing();
-                String line = PulseMessageSender.applyPlaceholders(
-                        template,
-                        Map.of("name", entry.name())
-                ).replace("<target", "<target_" + i);
-                sb.append(line).append("<br>");
-                resolvers = TagResolver.resolver(resolvers, support.targetTagFor(actor, i, entry.uuid(), entry.name()));
-            }
-
-            sb.append(SocialCommandSupport.formatFooter(loc.friend().requestsFooter(), "/" + root + " requests", page, countPage));
-            support.sender.sendFormatted(actor, sb.toString(), resolvers);
+            );
+            PaginatedListRenderer.send(
+                    support, actor, entries, page,
+                    support.commandConfig.get().safeFriend().safePerPage(),
+                    header, loc.friend().requestsFooter(), "/" + root + " requests",
+                    (i, entry) -> {
+                        String template = entry.incoming()
+                                ? loc.friend().requestsLineIncoming()
+                                : loc.friend().requestsLineOutgoing();
+                        String line = PulseMessageSender.applyPlaceholders(
+                                template,
+                                Map.of("name", entry.name())
+                        ).replace("<target", "<target_" + i);
+                        return new PaginatedListRenderer.RenderedLine(
+                                line, support.targetTagFor(actor, i, entry.uuid(), entry.name()));
+                    }
+            );
         });
     }
 
-    private void handleToggle(FPlayer actor, String option) {
+    private void handleToggle(FPlayer actor, String root, String option) {
         if (actor.isConsole()) return;
+        String normalizedOption = SocialCommandSupport.lower(option);
+        if (!"requests".equals(normalizedOption)
+                && !"notify".equals(normalizedOption)
+                && !"party".equals(normalizedOption)
+                && !"voice".equals(normalizedOption)) {
+            support.sendUsage(actor, root + " toggle", root + " toggle <requests|notify|party|voice>");
+            return;
+        }
         support.runAsync(() -> {
             SocialLocalization loc = support.sender.localization(actor);
+            SocialLocalization.Labels labels = loc != null ? loc.labels() : null;
             SocialSettings current = support.core.friends().getSettings(actor.uuid(), actor.name());
             SocialSettings next;
             String settingLabel;
             boolean enabled;
-            if ("notify".equalsIgnoreCase(option)) {
+            if ("notify".equals(normalizedOption)) {
                 next = current.withFriendNotifyEnabled(!current.friendNotifyEnabled());
-                settingLabel = loc.labels().settingNotify();
+                settingLabel = labels != null && labels.settingNotify() != null ? labels.settingNotify() : "notify";
                 enabled = next.friendNotifyEnabled();
-            } else if ("party".equalsIgnoreCase(option)) {
+            } else if ("party".equals(normalizedOption)) {
                 next = current.withPartyInvitesEnabled(!current.partyInvitesEnabled());
-                settingLabel = loc.labels().settingParty();
+                settingLabel = labels != null && labels.settingParty() != null ? labels.settingParty() : "party";
                 enabled = next.partyInvitesEnabled();
+            } else if ("voice".equals(normalizedOption)) {
+                boolean serverDefault = support.addonConfig.get().safeVoice().autoJoinParty();
+                boolean nextAutoJoin = !current.effectiveAutoJoinVoice(serverDefault);
+                next = current.withAutoJoinVoice(nextAutoJoin);
+                settingLabel = labels != null && labels.settingVoice() != null ? labels.settingVoice() : "voice";
+                enabled = nextAutoJoin;
             } else {
                 next = current.withFriendRequestsEnabled(!current.friendRequestsEnabled());
-                settingLabel = loc.labels().settingRequests();
+                settingLabel = labels != null && labels.settingRequests() != null ? labels.settingRequests() : "requests";
                 enabled = next.friendRequestsEnabled();
             }
             support.core.friends().updateSettings(next);
+            String stateText = enabled
+                    ? (labels != null && labels.enabled() != null ? labels.enabled() : "on")
+                    : (labels != null && labels.disabled() != null ? labels.disabled() : "off");
             support.sender.sendSystem(actor, SocialLocalization::settingUpdated,
                     Map.of("setting", settingLabel),
-                    Map.of("state", enabled ? loc.labels().enabled() : loc.labels().disabled()));
+                    Map.of("state", stateText));
         });
     }
 
@@ -305,6 +306,12 @@ final class FriendCommandHandler {
             support.runAsync(() -> {
                 SocialSettings s = support.core.friends().getSettings(actor.uuid(), actor.name());
                 boolean alreadyFriends = support.isPulseChatActive(actor, PulseChatRegistrar.CHAT_FRIENDS, s.chatMode() == ChatMode.FRIENDS);
+                if (!alreadyFriends
+                        && (!support.core.featureConfig().friendsEnabled()
+                        || !support.sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_FRIENDS))) {
+                    support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                    return;
+                }
                 ChatMode next = alreadyFriends ? ChatMode.DEFAULT : ChatMode.FRIENDS;
                 support.setPulseChatMode(actor, next, s.activeChannelName());
                 SocialLocalization loc = support.sender.localization(actor);
@@ -313,6 +320,6 @@ final class FriendCommandHandler {
             });
             return;
         }
-        support.chatDispatcher.sendFriendChat(actor, message);
+        support.runAsync(() -> support.chatDispatcher.sendFriendChat(actor, message));
     }
 }

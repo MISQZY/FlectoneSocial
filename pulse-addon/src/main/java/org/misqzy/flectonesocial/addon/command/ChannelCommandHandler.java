@@ -124,7 +124,9 @@ final class ChannelCommandHandler {
             int maxLen = Math.min(Math.max(2, support.core.featureConfig().maxChannelNameLength()), ChannelService.MAX_SQL_NAME_LENGTH);
             switch (res.status()) {
                 case SUCCESS -> {
-                    support.setPulseChatMode(actor, ChatMode.CHANNEL, res.channel().name());
+                    if (support.sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_CHANNEL)) {
+                        support.setPulseChatMode(actor, ChatMode.CHANNEL, res.channel().name());
+                    }
                     support.sender.sendSystem(actor, loc -> loc.channel().created(),
                             Map.of("channel", res.channel().name(), "tag", res.channel().tag()));
                 }
@@ -176,7 +178,9 @@ final class ChannelCommandHandler {
             var res = support.core.channels().joinChannel(actor.uuid(), actor.name(), name, password, admin);
             switch (res.status()) {
                 case SUCCESS -> {
-                    support.setPulseChatMode(actor, ChatMode.CHANNEL, res.channel().name());
+                    if (support.sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_CHANNEL)) {
+                        support.setPulseChatMode(actor, ChatMode.CHANNEL, res.channel().name());
+                    }
                     support.sender.sendSystem(actor, loc -> loc.channel().joined(), Map.of("channel", res.channel().name()));
                 }
                 case NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", name));
@@ -240,6 +244,10 @@ final class ChannelCommandHandler {
                 support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
                 return;
             }
+            if (support.isIgnoredBy(target, actor)) {
+                support.sender.sendSystem(actor, SocialLocalization::targetIgnoring, Map.of("target", target.name()));
+                return;
+            }
             var res = support.core.channels().inviteMember(actor.uuid(), actor.name(), channelName, target.uuid());
             switch (res.status()) {
                 case SUCCESS -> {
@@ -262,13 +270,7 @@ final class ChannelCommandHandler {
     }
 
     private void handleKick(FPlayer actor, String channelName, String targetName) {
-        if (actor.isConsole()) return;
-        support.runAsync(() -> {
-            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
-            if (targetUuid == null) {
-                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
-                return;
-            }
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
             var res = support.core.channels().kickMember(actor.uuid(), channelName, targetUuid);
             switch (res.status()) {
                 case SUCCESS -> {
@@ -294,13 +296,7 @@ final class ChannelCommandHandler {
     }
 
     private void handleMute(FPlayer actor, String channelName, String targetName) {
-        if (actor.isConsole()) return;
-        support.runAsync(() -> {
-            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
-            if (targetUuid == null) {
-                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
-                return;
-            }
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
             var res = support.core.channels().toggleMuteMember(actor.uuid(), channelName, targetUuid);
             switch (res.status()) {
                 case SUCCESS -> {
@@ -345,13 +341,7 @@ final class ChannelCommandHandler {
     }
 
     private void handleRole(FPlayer actor, String channelName, String targetName, ChannelRole newRole) {
-        if (actor.isConsole()) return;
-        support.runAsync(() -> {
-            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
-            if (targetUuid == null) {
-                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
-                return;
-            }
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
             var res = support.core.channels().setMemberRole(actor.uuid(), channelName, targetUuid, newRole);
             switch (res.status()) {
                 case SUCCESS -> support.sender.sendSystem(actor,
@@ -368,13 +358,7 @@ final class ChannelCommandHandler {
     }
 
     private void handleTransfer(FPlayer actor, String channelName, String targetName) {
-        if (actor.isConsole()) return;
-        support.runAsync(() -> {
-            UUID targetUuid = support.resolveUuid(targetName).orElse(null);
-            if (targetUuid == null) {
-                support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
-                return;
-            }
+        support.withResolvedTarget(actor, targetName, targetUuid -> {
             var res = support.core.channels().transferOwner(actor.uuid(), channelName, targetUuid);
             switch (res.status()) {
                 case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.channel().ownerTransferred(),
@@ -382,6 +366,7 @@ final class ChannelCommandHandler {
                 case NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", channelName));
                 case NOT_MEMBER -> support.sender.sendSystem(actor, loc -> loc.channel().notMember(), Map.of("channel", channelName));
                 case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                case MAX_CHANNELS_OWNED -> support.sender.sendSystem(actor, loc -> loc.channel().limitReached(), Map.of());
                 case SELF_NOT_ALLOWED -> support.sender.sendSystem(actor, loc -> loc.friend().selfError(), Map.of());
                 case STORAGE_ERROR -> support.sender.sendSystem(actor, SocialLocalization::storageError, Map.of());
                 default -> {}
@@ -412,7 +397,11 @@ final class ChannelCommandHandler {
                         String safeName = PulseMessageSender.escapeMiniMessage(m.name());
                         String rolePart = m.role() == ChannelRole.MEMBER ? "" : " " + SocialCommandSupport.formatChannelRole(loc, m.role());
                         String mutedPart = m.muted() ? loc.labels().mutedTag() : "";
-                        return "<fcolor:2>" + safeName + rolePart + mutedPart;
+                        String voicePart = support.voiceBridge().isPlayerInVoiceGroup(m.uuid(), ch.id())
+                                && loc.labels().voiceTag() != null
+                                ? loc.labels().voiceTag()
+                                : "";
+                        return "<fcolor:2>" + safeName + rolePart + mutedPart + voicePart;
                     })
                     .collect(Collectors.joining("<fcolor:1>, "));
 
@@ -446,48 +435,42 @@ final class ChannelCommandHandler {
     }
 
     private void handleList(FPlayer actor, String root, int page) {
-        List<CustomChannel> list = support.core.channels().getPublicChannels();
-        if (list.isEmpty()) {
-            support.sender.sendSystem(actor, loc -> loc.channel().listEmpty(), Map.of());
-            return;
-        }
-        int perPage = support.commandConfig.get().safeChannel().safePerPage();
-        int countPage = Math.max(1, (int) Math.ceil((double) list.size() / perPage));
-        if (page < 1 || page > countPage) {
-            support.sender.sendSystem(actor, SocialLocalization::nullPage, Map.of());
-            return;
-        }
-
-        SocialLocalization loc = support.sender.localization(actor);
-        List<CustomChannel> slice = list.subList((page - 1) * perPage, Math.min(list.size(), page * perPage));
-
-        StringBuilder sb = new StringBuilder();
-        sb.append(PulseMessageSender.applyPlaceholders(
-                loc.channel().listHeader(),
-                Map.of("count", String.valueOf(list.size()))
-        )).append("<br>");
-
-        for (CustomChannel ch : slice) {
-            String template;
-            if (!actor.isConsole() && ch.isMember(actor.uuid())) {
-                template = loc.channel().listLineJoined();
-            } else if (ch.hasPassword()) {
-                template = loc.channel().listLinePassword();
-            } else {
-                template = loc.channel().listLineJoin();
+        support.runAsync(() -> {
+            List<CustomChannel> list = support.core.channels().getPublicChannels();
+            if (list.isEmpty()) {
+                support.sender.sendSystem(actor, loc -> loc.channel().listEmpty(), Map.of());
+                return;
             }
-            sb.append(PulseMessageSender.applyPlaceholders(
-                    template,
-                    Map.of(
-                            "channel", ch.name(),
-                            "tag", ch.tag(),
-                            "size", String.valueOf(ch.members().size())
-                    )
-            )).append("<br>");
-        }
-
-        sb.append(SocialCommandSupport.formatFooter(loc.channel().listFooter(), "/" + root + " list", page, countPage));
-        support.sender.sendFormatted(actor, sb.toString(), TagResolver.empty());
+            SocialLocalization loc = support.sender.localization(actor);
+            String header = PulseMessageSender.applyPlaceholders(
+                    loc.channel().listHeader(),
+                    Map.of("count", String.valueOf(list.size()))
+            );
+            PaginatedListRenderer.send(
+                    support, actor, list, page,
+                    support.commandConfig.get().safeChannel().safePerPage(),
+                    header, loc.channel().listFooter(), "/" + root + " list",
+                    (i, ch) -> {
+                        String template;
+                        if (!actor.isConsole() && ch.isMember(actor.uuid())) {
+                            template = loc.channel().listLineJoined();
+                        } else if (ch.hasPassword()) {
+                            template = loc.channel().listLinePassword();
+                        } else {
+                            template = loc.channel().listLineJoin();
+                        }
+                        String line = PulseMessageSender.applyPlaceholders(
+                                template,
+                                Map.of(
+                                        "channel", ch.name(),
+                                        "tag", ch.tag(),
+                                        "size", String.valueOf(ch.members().size())
+                                )
+                        );
+                        return PaginatedListRenderer.RenderedLine.plain(line);
+                    }
+            );
+        });
     }
 
     private void handleChat(FPlayer actor, String channelName, String message) {
@@ -507,6 +490,12 @@ final class ChannelCommandHandler {
                 boolean alreadySameChannel = support.isPulseChatActive(actor, PulseChatRegistrar.CHAT_CHANNEL,
                         current.chatMode() == ChatMode.CHANNEL)
                         && ch.get().name().equalsIgnoreCase(current.activeChannelName());
+                if (!alreadySameChannel
+                        && (!support.core.featureConfig().channelsEnabled()
+                        || !support.sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_CHANNEL))) {
+                    support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                    return;
+                }
                 ChatMode next = alreadySameChannel ? ChatMode.DEFAULT : ChatMode.CHANNEL;
                 support.setPulseChatMode(actor, next, ch.get().name());
                 SocialLocalization loc = support.sender.localization(actor);
@@ -515,7 +504,7 @@ final class ChannelCommandHandler {
             });
             return;
         }
-        support.chatDispatcher.sendChannelChat(actor, channelName, message);
+        support.runAsync(() -> support.chatDispatcher.sendChannelChat(actor, channelName, message));
     }
 
     private void handleVoice(FPlayer actor, String channelName) {
