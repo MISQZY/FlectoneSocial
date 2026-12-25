@@ -38,6 +38,8 @@ public final class SyncMessageCodec {
     private static final byte TYPE_CHANNEL_CHAT = 11;
     private static final byte TYPE_CHANNEL_INVITE = 12;
     private static final byte TYPE_PARTY_NOTICE = 13;
+    private static final byte TYPE_FRIEND_REQUEST_DENIED = 14;
+    private static final byte TYPE_CHANNEL_RENAMED = 15;
 
     private SyncMessageCodec() {}
 
@@ -61,6 +63,10 @@ public final class SyncMessageCodec {
             writeUuid(out, m.targetUuid());
             out.writeUTF(safe(m.targetName()));
             out.writeLong(m.expiresAtMillis());
+        } else if (message instanceof SyncMessage.FriendRequestDenied m) {
+            out.writeByte(TYPE_FRIEND_REQUEST_DENIED);
+            writeUuid(out, m.requesterUuid());
+            writeUuid(out, m.targetUuid());
         } else if (message instanceof SyncMessage.FriendAccepted m) {
             out.writeByte(TYPE_FRIEND_ACCEPTED);
             writeUuid(out, m.accepterUuid());
@@ -126,6 +132,11 @@ public final class SyncMessageCodec {
             out.writeByte(TYPE_CHANNEL_INVALIDATED);
             out.writeUTF(safe(m.normalizedChannelName()));
             out.writeBoolean(m.deleted());
+        } else if (message instanceof SyncMessage.ChannelRenamed m) {
+            out.writeByte(TYPE_CHANNEL_RENAMED);
+            out.writeUTF(safe(m.oldNormalizedName()));
+            out.writeUTF(safe(m.newName()));
+            out.writeUTF(safe(m.newTag()));
         } else if (message instanceof SyncMessage.ChannelInviteSent m) {
             out.writeByte(TYPE_CHANNEL_INVITE);
             writeUuid(out, m.channelId());
@@ -160,6 +171,8 @@ public final class SyncMessageCodec {
             return switch (type) {
                 case TYPE_FRIEND_REQUEST -> new SyncMessage.FriendRequestSent(
                         origin, readUuid(in), in.readUTF(), readUuid(in), in.readUTF(), in.readLong());
+                case TYPE_FRIEND_REQUEST_DENIED -> new SyncMessage.FriendRequestDenied(
+                        origin, readUuid(in), readUuid(in));
                 case TYPE_FRIEND_ACCEPTED -> new SyncMessage.FriendAccepted(
                         origin, readUuid(in), in.readUTF(), readUuid(in), in.readLong());
                 case TYPE_FRIEND_REMOVED -> new SyncMessage.FriendRemoved(
@@ -209,6 +222,8 @@ public final class SyncMessageCodec {
                 }
                 case TYPE_CHANNEL_INVALIDATED -> new SyncMessage.ChannelInvalidated(
                         origin, in.readUTF(), in.readBoolean());
+                case TYPE_CHANNEL_RENAMED -> new SyncMessage.ChannelRenamed(
+                        origin, in.readUTF(), in.readUTF(), in.readUTF());
                 case TYPE_CHANNEL_INVITE -> new SyncMessage.ChannelInviteSent(
                         origin, readUuid(in), in.readUTF(), readUuid(in), in.readUTF(), readUuid(in), in.readLong());
                 case TYPE_CHANNEL_CHAT -> new SyncMessage.ChannelChat(

@@ -61,6 +61,7 @@ public final class SocialCore {
         this.friendService = new FriendService(platform, this.messenger, this::storage, this::featureConfig);
         this.partyService = new PartyService(platform, this.messenger, this::storage, this::featureConfig, this.friendService);
         this.channelService = new ChannelService(platform, this.messenger, this::storage, this::featureConfig);
+        this.channelService.setOnChannelRenamed(this.friendService::onChannelRenamed);
         this.chatRouter = new SocialChatRouter(this::featureConfig, this.friendService, this.channelService);
 
         this.channelService.loadAllFromStorage();
@@ -165,6 +166,8 @@ public final class SocialCore {
         if (closed || message == null) return;
         if (message instanceof SyncMessage.FriendRequestSent m) {
             friendService.applyRemoteFriendRequest(m);
+        } else if (message instanceof SyncMessage.FriendRequestDenied m) {
+            friendService.applyRemoteFriendRequestDenied(m);
         } else if (message instanceof SyncMessage.FriendAccepted m) {
             friendService.applyRemoteFriendAccepted(m);
         } else if (message instanceof SyncMessage.FriendRemoved m) {
@@ -177,6 +180,9 @@ public final class SocialCore {
             partyService.applyRemotePartyInvite(m);
         } else if (message instanceof SyncMessage.ChannelInvalidated m) {
             channelService.applyRemoteChannelInvalidated(m);
+        } else if (message instanceof SyncMessage.ChannelRenamed m) {
+            channelService.applyRemoteChannelRenamed(m);
+            friendService.onChannelRenamed(m.oldNormalizedName(), m.newName());
         } else if (message instanceof SyncMessage.ChannelInviteSent m) {
             channelService.applyRemoteChannelInvite(m);
         }

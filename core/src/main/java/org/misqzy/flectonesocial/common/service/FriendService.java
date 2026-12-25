@@ -436,6 +436,7 @@ public final class FriendService {
     }
 
     public FriendActionResult denyRequest(UUID targetUuid, UUID requesterUuid) {
+        SocialFeatureConfig cfg = configSupplier.get();
         synchronized (friendLock) {
             Storage storage = storageSupplier.get();
             boolean removedDb = storage.deleteFriendRequest(requesterUuid, targetUuid);
@@ -443,8 +444,11 @@ public final class FriendService {
             if (!removedDb && !removedCache) {
                 return FriendActionResult.of(ActionStatus.REQUEST_NOT_FOUND);
             }
-            return FriendActionResult.of(ActionStatus.SUCCESS);
         }
+        if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
+            messenger.send(new SyncMessage.FriendRequestDenied(platform.serverId(), requesterUuid, targetUuid));
+        }
+        return FriendActionResult.of(ActionStatus.SUCCESS);
     }
 
     public FriendActionResult removeFriend(UUID actorUuid, UUID targetUuid) {
@@ -483,6 +487,23 @@ public final class FriendService {
         if (senderOut != null) {
             senderOut.put(msg.targetUuid(), req);
         }
+    }
+
+    public void applyRemoteFriendRequestDenied(SyncMessage.FriendRequestDenied msg) {
+        if (msg.originServer().equals(platform.serverId())) return;
+        removeRequestFromCaches(msg.requesterUuid(), msg.targetUuid());
+    }
+
+    public void onChannelRenamed(String oldChannelName, String newChannelName) {
+        if (oldChannelName == null || oldChannelName.isBlank() || newChannelName == null || newChannelName.isBlank()) {
+            return;
+        }
+        settingsCache.replaceAll((uuid, settings) -> {
+            if (settings != null && oldChannelName.equalsIgnoreCase(settings.activeChannelName())) {
+                return settings.withChatMode(settings.chatMode(), newChannelName);
+            }
+            return settings;
+        });
     }
 
     public void applyRemoteFriendAccepted(SyncMessage.FriendAccepted msg) {

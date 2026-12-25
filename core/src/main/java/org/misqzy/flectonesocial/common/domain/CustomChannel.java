@@ -86,4 +86,8 @@ public record CustomChannel(
     public CustomChannel withTag(String newTag) {
         return new CustomChannel(id, name, newTag, ownerUuid, passwordHash, isPublic, createdAtMillis, members);
     }
+
+    public CustomChannel withNameAndTag(String newName, String newTag) {
+        return new CustomChannel(id, newName, newTag, ownerUuid, passwordHash, isPublic, createdAtMillis, members);
+    }
 }

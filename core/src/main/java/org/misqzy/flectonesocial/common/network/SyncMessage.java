@@ -10,6 +10,7 @@ import java.util.UUID;
  */
 public sealed interface SyncMessage permits
         SyncMessage.FriendRequestSent,
+        SyncMessage.FriendRequestDenied,
         SyncMessage.FriendAccepted,
         SyncMessage.FriendRemoved,
         SyncMessage.FriendPresence,
@@ -20,6 +21,7 @@ public sealed interface SyncMessage permits
         SyncMessage.PartyChat,
         SyncMessage.PartyNotice,
         SyncMessage.ChannelInvalidated,
+        SyncMessage.ChannelRenamed,
         SyncMessage.ChannelInviteSent,
         SyncMessage.ChannelChat {
 
@@ -32,12 +34,15 @@ public sealed interface SyncMessage permits
         PROMOTED,
         DEMOTED,
         OPENED,
-        CLOSED
+        CLOSED,
+        RENAMED
     }
 
     String originServer();
 
     record FriendRequestSent(String originServer, UUID senderUuid, String senderName, UUID targetUuid, String targetName, long expiresAtMillis) implements SyncMessage {}
+
+    record FriendRequestDenied(String originServer, UUID requesterUuid, UUID targetUuid) implements SyncMessage {}
 
     record FriendAccepted(String originServer, UUID accepterUuid, String accepterName, UUID requesterUuid, long createdAtMillis) implements SyncMessage {}
 
@@ -63,6 +68,8 @@ public sealed interface SyncMessage permits
     }
 
     record ChannelInvalidated(String originServer, String normalizedChannelName, boolean deleted) implements SyncMessage {}
+
+    record ChannelRenamed(String originServer, String oldNormalizedName, String newName, String newTag) implements SyncMessage {}
 
     record ChannelInviteSent(String originServer, UUID channelId, String channelName, UUID inviterUuid, String inviterName, UUID targetUuid, long expiresAtMillis) implements SyncMessage {}
 

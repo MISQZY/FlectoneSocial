@@ -70,6 +70,10 @@ public interface Storage extends AutoCloseable {
 
     boolean deleteChannelMember(UUID channelId, UUID memberUuid);
 
+    default int renameActiveChannel(String oldNormalizedName, String newChannelName) {
+        return 0;
+    }
+
     // --- Active parties (persisted for seamless cross-server switches & empty-server sync) ---
 
     List<Party> loadAllParties();

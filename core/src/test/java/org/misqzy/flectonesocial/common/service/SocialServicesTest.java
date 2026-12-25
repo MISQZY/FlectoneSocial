@@ -397,4 +397,61 @@ class SocialServicesTest {
         assertEquals(ChatMode.FRIENDS,
                 core.chatRouter().resolveTriggerOnly("@f explicit trigger").orElseThrow().targetMode());
     }
+
+    @Test
+    void partyAndChannelRenamePersistAndUpdateActiveChannelSettings() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+
+        // Party rename (leader succeeds, non-leader rejected, persisted to SQL)
+        core.parties().createParty(alice, "Alice", "Old Party");
+        core.parties().invite(alice, "Alice", bob, "Bob");
+        core.parties().acceptInvite(bob, "Bob", alice);
+
+        assertEquals(PartyService.Status.NO_PERMISSION,
+                core.parties().renameParty(bob, "Hijacked").status());
+        assertEquals(PartyService.Status.INVALID_NAME,
+                core.parties().renameParty(alice, "   ").status());
+        var partyRenamed = core.parties().renameParty(alice, "Новая Группа");
+        assertEquals(PartyService.Status.SUCCESS, partyRenamed.status());
+        assertEquals("Новая Группа", core.parties().getPartyOf(alice).orElseThrow().name());
+        assertEquals("Новая Группа", core.storage().loadPartyForPlayer(alice).orElseThrow().name());
+
+        // Channel rename updates DB, cache, default tag, and members' activeChannelName
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().createChannel(alice, "Alice", "Trade", null, null, true).status());
+        assertEquals(ChannelService.Status.SUCCESS,
+                core.channels().createChannel(alice, "Alice", "Taken", "TKN", null, true).status());
+        core.friends().setChatMode(alice, "Alice", ChatMode.CHANNEL, "Trade");
+
+        assertEquals(ChannelService.Status.NO_PERMISSION,
+                core.channels().renameChannel(bob, "Trade", "Market", null).status());
+        assertEquals(ChannelService.Status.ALREADY_EXISTS,
+                core.channels().renameChannel(alice, "Trade", "Taken", null).status());
+
+        var chRenamed = core.channels().renameChannel(alice, "Trade", "Рынок", "РНК");
+        assertEquals(ChannelService.Status.SUCCESS, chRenamed.status());
+        assertTrue(core.channels().getChannel("Trade").isEmpty());
+        assertEquals("Рынок", core.channels().getChannel("Рынок").orElseThrow().name());
+        assertEquals("РНК", core.channels().getChannel("Рынок").orElseThrow().tag());
+        assertEquals("Рынок", core.friends().getCachedSettings(alice).orElseThrow().activeChannelName());
+        assertEquals("Рынок", core.storage().loadSettings(alice).orElseThrow().activeChannelName());
+    }
+
+    @Test
+    void remoteFriendRequestDeniedClearsOutgoingRequestCache() {
+        UUID alice = UUID.randomUUID();
+        UUID bob = UUID.randomUUID();
+        core.friends().loadPlayer(alice, "Alice");
+        core.friends().loadPlayer(bob, "Bob");
+
+        core.friends().sendRequest(alice, "Alice", bob, "Bob");
+        assertEquals(1, core.friends().getCachedOutgoingRequests(alice).size());
+
+        core.friends().applyRemoteFriendRequestDenied(
+                new org.misqzy.flectonesocial.common.network.SyncMessage.FriendRequestDenied("srv-other", alice, bob));
+        assertTrue(core.friends().getCachedOutgoingRequests(alice).isEmpty());
+    }
 }

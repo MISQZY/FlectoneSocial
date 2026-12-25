@@ -41,7 +41,8 @@ public final class PartyService {
         SELF_NOT_ALLOWED,
         PARTY_NOT_FOUND,
         PARTY_NOT_OPEN,
-        INVALID_ROLE_CHANGE
+        INVALID_ROLE_CHANGE,
+        INVALID_NAME
     }
 
     public record PartyResult(Status status, Party party, PartyInvite invite) {
@@ -499,6 +500,33 @@ public final class PartyService {
             }
         }
         return removed;
+    }
+
+    public PartyResult renameParty(UUID actorUuid, String rawNewName) {
+        SocialFeatureConfig cfg = configSupplier.get();
+        if (!cfg.partiesEnabled()) return PartyResult.of(Status.FEATURE_DISABLED);
+        if (rawNewName == null || rawNewName.isBlank()) return PartyResult.of(Status.INVALID_NAME);
+
+        String trimmed = rawNewName.trim();
+        if (trimmed.length() > MAX_PARTY_NAME_LENGTH) {
+            trimmed = trimmed.substring(0, MAX_PARTY_NAME_LENGTH).trim();
+        }
+        if (trimmed.isEmpty()) return PartyResult.of(Status.INVALID_NAME);
+
+        Party updated;
+        synchronized (partyLock) {
+            UUID partyId = partyIdByPlayer.get(actorUuid);
+            if (partyId == null) return PartyResult.of(Status.NOT_IN_PARTY);
+            Party party = partiesById.get(partyId);
+            if (party == null) return PartyResult.of(Status.NOT_IN_PARTY);
+            if (!party.isLeader(actorUuid)) return PartyResult.of(Status.NO_PERMISSION);
+
+            updated = party.withName(trimmed);
+            partiesById.put(partyId, updated);
+        }
+
+        broadcastPartyUpdated(updated);
+        return PartyResult.ok(updated);
     }
 
     public PartyResult toggleOpen(UUID actorUuid) {

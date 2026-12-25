@@ -29,6 +29,7 @@ class SyncMessageCodecTest {
 
         List<SyncMessage> all = List.of(
                 new SyncMessage.FriendRequestSent("srv-1", a, "Alice", b, "Bob", 99999L),
+                new SyncMessage.FriendRequestDenied("srv-1", a, b),
                 new SyncMessage.FriendAccepted("srv-1", b, "Bob", a, 88888L),
                 new SyncMessage.FriendRemoved("srv-1", a, b),
                 new SyncMessage.FriendPresence("srv-1", a, "Alice", true),
@@ -37,8 +38,9 @@ class SyncMessageCodecTest {
                 new SyncMessage.PartyDisbanded("srv-1", id, a),
                 new SyncMessage.PartyInviteSent("srv-1", id, a, "Alice", b, 77777L),
                 new SyncMessage.PartyChat("srv-1", id, a, "Alice", "go go go"),
-                new SyncMessage.PartyNotice("srv-1", id, Set.of(a, b), SyncMessage.PartyNoticeKind.JOINED, "Bob"),
+                new SyncMessage.PartyNotice("srv-1", id, Set.of(a, b), SyncMessage.PartyNoticeKind.RENAMED, "Raid Squad"),
                 new SyncMessage.ChannelInvalidated("srv-1", "trade", false),
+                new SyncMessage.ChannelRenamed("srv-1", "trade", "Market", "MKT"),
                 new SyncMessage.ChannelInviteSent("srv-1", id, "Secret", a, "Alice", b, 66666L),
                 new SyncMessage.ChannelChat("srv-1", "Trade", "TRD", a, "Alice", "WTB beacon")
         );

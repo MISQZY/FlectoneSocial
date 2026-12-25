@@ -653,6 +653,23 @@ public abstract class BaseSqlStorage implements Storage {
     }
 
     @Override
+    public int renameActiveChannel(String oldNormalizedName, String newChannelName) {
+        if (oldNormalizedName == null || oldNormalizedName.isBlank() || newChannelName == null || newChannelName.isBlank()) {
+            return 0;
+        }
+        String sql = "UPDATE " + tables.settings() + " SET active_channel = ? WHERE LOWER(active_channel) = ?";
+        try (Connection conn = openConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, newChannelName);
+            stmt.setString(2, oldNormalizedName.toLowerCase(Locale.ROOT));
+            return stmt.executeUpdate();
+        } catch (SQLException e) {
+            PluginLog.warn(logger, "renameActiveChannel", e);
+            return 0;
+        }
+    }
+
+    @Override
     public List<Party> loadAllParties() {
         Map<UUID, PartyRow> rows = new LinkedHashMap<>();
         String partySql = "SELECT id, name, leader_uuid, is_open, created_at FROM " + tables.parties();

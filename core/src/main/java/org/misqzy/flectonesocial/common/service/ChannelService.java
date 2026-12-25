@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -79,6 +80,7 @@ public final class ChannelService {
     private final Supplier<SocialFeatureConfig> configSupplier;
     private volatile LimitResolver limitResolver = LimitResolver.DEFAULT;
     private volatile SocialEventListener eventListener = SocialEventListener.NOOP;
+    private volatile BiConsumer<String, String> onChannelRenamed = (oldName, newName) -> {};
 
     private final Map<String, CustomChannel> channelsByName = new ConcurrentHashMap<>();
     private final Map<UUID, Map<String, ChannelInvite>> invitesByTarget = new ConcurrentHashMap<>();
@@ -99,6 +101,10 @@ public final class ChannelService {
 
     public void setLimitResolver(LimitResolver limitResolver) {
         this.limitResolver = limitResolver == null ? LimitResolver.DEFAULT : limitResolver;
+    }
+
+    public void setOnChannelRenamed(BiConsumer<String, String> callback) {
+        this.onChannelRenamed = callback == null ? (oldName, newName) -> {} : callback;
     }
 
     public void loadAllFromStorage() {
@@ -344,6 +350,73 @@ public final class ChannelService {
         return ChannelResult.ok(updated);
     }
 
+    public ChannelResult renameChannel(UUID actorUuid, String oldChannelName, String rawNewName, String rawNewTag) {
+        SocialFeatureConfig cfg = configSupplier.get();
+        if (!cfg.channelsEnabled()) return ChannelResult.of(Status.FEATURE_DISABLED);
+
+        String oldKey = normalize(oldChannelName);
+        if (oldKey == null) return ChannelResult.of(Status.NOT_FOUND);
+        if (rawNewName == null || rawNewName.isBlank()) return ChannelResult.of(Status.INVALID_NAME);
+
+        String newName = rawNewName.trim();
+        int maxNameLen = Math.min(Math.max(2, cfg.maxChannelNameLength()), MAX_SQL_NAME_LENGTH);
+        if (newName.length() < 2 || newName.length() > maxNameLen || !NAME_CHARS.matcher(newName).matches()) {
+            return ChannelResult.of(Status.INVALID_NAME);
+        }
+        String newKey = newName.toLowerCase(Locale.ROOT);
+
+        int maxTagLen = Math.min(Math.max(1, cfg.maxChannelTagLength()), MAX_SQL_TAG_LENGTH);
+        String explicitTag = null;
+        if (rawNewTag != null && !rawNewTag.isBlank()) {
+            String trimmedTag = rawNewTag.trim();
+            if (!TAG_CHARS.matcher(trimmedTag).matches()) {
+                return ChannelResult.of(Status.INVALID_NAME);
+            }
+            explicitTag = trimmedTag.length() > maxTagLen ? trimmedTag.substring(0, maxTagLen) : trimmedTag;
+        }
+
+        CustomChannel updated;
+        String previousName;
+        synchronized (createOwnerLock) {
+            CustomChannel existing = channelsByName.get(oldKey);
+            if (existing == null) return ChannelResult.of(Status.NOT_FOUND);
+            if (!existing.isOwner(actorUuid)) return ChannelResult.of(Status.NO_PERMISSION);
+
+            if (!newKey.equals(oldKey)
+                    && (channelsByName.containsKey(newKey) || storageSupplier.get().loadChannelByName(newKey).isPresent())) {
+                return ChannelResult.of(Status.ALREADY_EXISTS);
+            }
+
+            String resolvedTag;
+            if (explicitTag != null) {
+                resolvedTag = explicitTag;
+            } else if (existing.tag().equals(existing.name())) {
+                resolvedTag = newName.length() > maxTagLen ? newName.substring(0, maxTagLen) : newName;
+            } else {
+                resolvedTag = existing.tag();
+            }
+
+            previousName = existing.name();
+            updated = existing.withNameAndTag(newName, resolvedTag);
+            if (!storageSupplier.get().saveChannel(updated)) {
+                return ChannelResult.of(Status.STORAGE_ERROR);
+            }
+            if (!newKey.equals(oldKey)) {
+                channelsByName.remove(oldKey);
+                channelLocks.remove(oldKey);
+                migrateInvites(oldKey, newKey, updated.name());
+            }
+            channelsByName.put(newKey, updated);
+            storageSupplier.get().renameActiveChannel(oldKey, updated.name());
+        }
+
+        onChannelRenamed.accept(previousName, updated.name());
+        if (cfg.proxySyncEnabled() && messenger.isEnabled()) {
+            messenger.send(new SyncMessage.ChannelRenamed(platform.serverId(), oldKey, updated.name(), updated.tag()));
+        }
+        return ChannelResult.ok(updated);
+    }
+
     public ChannelResult setPassword(UUID actorUuid, String channelName, String newPlainPassword) {
         String key = normalize(channelName);
         if (key == null) return ChannelResult.of(Status.NOT_FOUND);
@@ -550,6 +623,33 @@ public final class ChannelService {
             return;
         }
         refreshChannel(key);
+    }
+
+    public void applyRemoteChannelRenamed(SyncMessage.ChannelRenamed msg) {
+        if (msg.originServer().equals(platform.serverId())) return;
+        String oldKey = normalize(msg.oldNormalizedName());
+        String newKey = normalize(msg.newName());
+        if (oldKey != null && !oldKey.equals(newKey)) {
+            channelsByName.remove(oldKey);
+            channelLocks.remove(oldKey);
+            if (newKey != null) {
+                migrateInvites(oldKey, newKey, msg.newName());
+            }
+        }
+        if (newKey != null) {
+            refreshChannel(newKey);
+        }
+    }
+
+    private void migrateInvites(String oldKey, String newKey, String newChannelName) {
+        invitesByTarget.forEach((target, map) -> {
+            ChannelInvite oldInvite = map.remove(oldKey);
+            if (oldInvite != null) {
+                map.put(newKey, new ChannelInvite(
+                        oldInvite.channelId(), newChannelName, oldInvite.inviterUuid(),
+                        oldInvite.inviterName(), oldInvite.targetUuid(), oldInvite.expiresAtMillis()));
+            }
+        });
     }
 
     private Object lockFor(String normalizedName) {
