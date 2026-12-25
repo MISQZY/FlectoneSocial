@@ -5,6 +5,7 @@ plugins {
 repositories {
     maven("https://repo.papermc.io/repository/maven-public/")
     maven("https://repo.extendedclip.com/releases/")
+    maven("https://maven.maxhenkel.de/repository/public")
 }
 
 configurations.named("runtimeClasspath") {
@@ -22,6 +23,7 @@ dependencies {
 
     compileOnly("org.spigotmc:spigot-api:${project.findProperty("spigotVersion")}")
     compileOnly("me.clip:placeholderapi:${project.findProperty("placeholderapiVersion")}")
+    compileOnly("de.maxhenkel.voicechat:voicechat-api:${project.findProperty("voicechatApiVersion")}")
     compileOnly("net.flectone.pulse:api:${project.findProperty("flectonePulseVersion")}")
     compileOnly("org.jetbrains:annotations:${project.findProperty("annotationsVersion")}")
 
@@ -30,6 +32,7 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation("org.spigotmc:spigot-api:${project.findProperty("spigotVersion")}")
     testImplementation("me.clip:placeholderapi:${project.findProperty("placeholderapiVersion")}")
+    testImplementation("de.maxhenkel.voicechat:voicechat-api:${project.findProperty("voicechatApiVersion")}")
     testImplementation("net.flectone.pulse:api:${project.findProperty("flectonePulseVersion")}")
     testRuntimeOnly("com.h2database:h2:${project.findProperty("h2Version")}")
 }

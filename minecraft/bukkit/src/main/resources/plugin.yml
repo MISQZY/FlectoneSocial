@@ -4,5 +4,5 @@ main: org.misqzy.flectonesocial.bukkit.FlectoneSocialPlugin
 api-version: '1.20.5'
 authors: [MISQZY]
 description: Dynamic social groups (Friends, Parties, Custom Channels) addon for FlectonePulse 1.16.0+
-softdepend: [FlectonePulse, PlaceholderAPI]
+softdepend: [FlectonePulse, PlaceholderAPI, voicechat]
 folia-supported: true

@@ -17,11 +17,13 @@ import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.misqzy.flectonesocial.addon.FlectoneSocialAddon;
+import org.misqzy.flectonesocial.addon.bridge.VoiceBridge;
 import org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPI;
 import org.misqzy.flectonesocial.bukkit.api.FlectoneSocialAPIImpl;
 import org.misqzy.flectonesocial.bukkit.integration.BukkitPermissionLimitResolver;
 import org.misqzy.flectonesocial.bukkit.integration.FlectonePulseLifecycleHook;
 import org.misqzy.flectonesocial.bukkit.integration.PlaceholderAPIHook;
+import org.misqzy.flectonesocial.bukkit.integration.SimpleVoiceChatHook;
 import org.misqzy.flectonesocial.common.di.SocialCore;
 import org.misqzy.flectonesocial.common.event.SocialEventListener;
 import org.misqzy.flectonesocial.common.log.PluginLog;
@@ -49,6 +51,8 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
     private final AtomicBoolean duplicateDisabling = new AtomicBoolean();
     private PlaceholderAPIHook placeholderHook;
     private BukkitPermissionLimitResolver limitResolver;
+    private VoiceBridge voiceBridge = VoiceBridge.NOOP;
+    private Runnable voiceShutdown;
 
     @Override
     public void onLoad() {
@@ -58,12 +62,20 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
     @Override
     public void onEnable() {
         globalScheduler = new BukkitGlobalScheduler(this);
+        runSafe("hooking Simple Voice Chat", this::registerVoiceChatIfPresent);
         lifecycleHook = FlectonePulseLifecycleHook.start(this, globalScheduler, this);
     }
 
     @Override
     public void onDisable() {
         unloaded = true;
+        runSafe("shutting down Simple Voice Chat hook", () -> {
+            if (voiceShutdown != null) {
+                voiceShutdown.run();
+                voiceShutdown = null;
+            }
+            voiceBridge = VoiceBridge.NOOP;
+        });
         runSafe("shutting down FlectonePulse lifecycle hook", () -> {
             if (lifecycleHook != null) {
                 lifecycleHook.shutdown();
@@ -105,6 +117,7 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
             this.addon = null;
             if (current != null) {
                 current.setEventListener(SocialEventListener.NOOP);
+                current.setVoiceBridge(VoiceBridge.NOOP);
                 if (pulseStillRunning) {
                     PulseAttachment.unregisterSilently(current);
                 }
@@ -125,6 +138,8 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
             if (current.core() != null) {
                 wireLimitResolver(current);
                 wireBukkitServices(current);
+                current.setVoiceBridge(voiceBridge);
+                voiceBridge.onConfigReloaded();
             } else {
                 // Addon was disabled via addons.flectonesocial.enable: false
                 unregisterLimitResolver();
@@ -168,6 +183,11 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
         Bukkit.getServicesManager().unregisterAll(this);
         Bukkit.getServicesManager().register(FlectoneSocialAPI.class, api, this, ServicePriority.Normal);
         syncPlaceholderRegistration(api);
+    }
+
+    private void registerVoiceChatIfPresent() {
+        if (!Bukkit.getPluginManager().isPluginEnabled("voicechat")) return;
+        VoiceChatAttachment.register(this);
     }
 
     private void syncPlaceholderRegistration(FlectoneSocialAPI api) {
@@ -277,6 +297,7 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
             if (current.core() != null) {
                 plugin.wireLimitResolver(current);
                 plugin.wireBukkitServices(current);
+                current.setVoiceBridge(plugin.voiceBridge);
             }
 
             plugin.getLogger().info("FlectoneSocial Bukkit wrapper v" + BuildVersion.VERSION
@@ -318,6 +339,26 @@ public final class FlectoneSocialPlugin extends JavaPlugin implements FlectonePu
             } catch (RuntimeException | LinkageError ignored) {
                 // Pulse already tore down its registry
             }
+        }
+    }
+
+    /** Isolated nested class keeping Simple Voice Chat types off the outer plugin's linkage boundary. */
+    private static final class VoiceChatAttachment {
+        private VoiceChatAttachment() {}
+
+        static void register(FlectoneSocialPlugin plugin) {
+            de.maxhenkel.voicechat.api.BukkitVoicechatService service =
+                    Bukkit.getServicesManager().load(de.maxhenkel.voicechat.api.BukkitVoicechatService.class);
+            if (service == null) return;
+            SimpleVoiceChatHook hook = new SimpleVoiceChatHook(() -> plugin.addon, plugin.getLogger());
+            hook.register(service);
+            plugin.voiceBridge = hook;
+            plugin.voiceShutdown = hook::shutdown;
+            FlectoneSocialAddon current = plugin.addon;
+            if (current != null) {
+                current.setVoiceBridge(hook);
+            }
+            plugin.getLogger().info("Simple Voice Chat integration enabled.");
         }
     }
 }
