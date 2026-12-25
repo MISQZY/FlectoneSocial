@@ -110,7 +110,7 @@ public final class SimpleVoiceChatHook implements VoicechatPlugin, VoiceBridge {
         if (!voiceCfg.autoJoinParty()) return;
 
         VoicechatConnection conn = event.getConnection();
-        if (conn == null || !conn.isConnected() || conn.getGroup() != null) return;
+        if (conn == null || conn.getGroup() != null) return;
         UUID playerUuid = conn.getPlayer().getUuid();
 
         SocialCore core = currentCore();
@@ -118,7 +118,21 @@ public final class SimpleVoiceChatHook implements VoicechatPlugin, VoiceBridge {
         Optional<Party> partyOpt = core.parties().getPartyOf(playerUuid);
         if (partyOpt.isPresent()) {
             connectToPartyGroup(conn, partyOpt.get(), voiceCfg);
+            return;
         }
+        // Fallback when SVC handshake completes before PlayerJoinEvent finished syncing party from SQL
+        core.platform().scheduler().runAsync(() -> {
+            if (!isAvailable() || !voiceConfig().autoJoinParty()) return;
+            core.parties().syncPlayerPartyFromStorage(playerUuid);
+            core.parties().getPartyOf(playerUuid).ifPresent(party -> {
+                VoicechatServerApi api = this.serverApi;
+                if (api == null) return;
+                VoicechatConnection latest = api.getConnectionOf(playerUuid);
+                if (latest != null && latest.getGroup() == null) {
+                    connectToPartyGroup(latest, party, voiceConfig());
+                }
+            });
+        });
     }
 
     void onJoinGroup(JoinGroupEvent event) {

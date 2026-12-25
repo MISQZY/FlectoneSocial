@@ -121,10 +121,14 @@ final class PartyCommandHandler {
                 support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
                 return;
             }
+            boolean wasInParty = support.core.parties().getPartyOf(actor.uuid()).isPresent();
             var res = support.core.parties().invite(actor.uuid(), actor.name(), target.uuid(), target.name(), support.defaultPartyName(actor));
             switch (res.status()) {
                 case SUCCESS -> {
                     support.sender.sendSystem(actor, loc -> loc.party().invited(), Map.of("target", target.name()));
+                    if (!wasInParty) {
+                        support.voiceBridge().onPartyJoined(actor.uuid(), res.party());
+                    }
                     if (support.isLocalPlayer(target)) {
                         support.sender.sendNotify(target, loc -> loc.party().inviteReceived(), Map.of("sender", actor.name()));
                     }

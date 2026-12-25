@@ -720,8 +720,17 @@ class PulseAddonIntegrationTest {
         assertTrue(core.parties().getInvitesFor(vanishedStaffId).isEmpty());
 
         // Remote Bob (stale offline in local cache, online in DB) MUST receive the invite
+        // AND Alice (implicitly creating the party via /party invite) must trigger onPartyJoined for voice auto-join
+        AtomicReference<UUID> voiceAutoJoinedPlayer = new AtomicReference<>();
+        chatDispatcher.setVoiceBridge(new org.misqzy.flectonesocial.addon.bridge.VoiceBridge() {
+            @Override public boolean isAvailable() { return true; }
+            @Override public void onPartyJoined(UUID playerUuid, org.misqzy.flectonesocial.common.domain.Party party) {
+                voiceAutoJoinedPlayer.set(playerUuid);
+            }
+        });
         manager.commandExecutor().executeCommand(alice, "party invite Bob").join();
         assertEquals(1, core.parties().getInvitesFor(remoteBobId).size());
+        assertEquals(aliceId, voiceAutoJoinedPlayer.get());
     }
 
     private static FPlayer fakePlayer(UUID uuid, String name, boolean online) {
