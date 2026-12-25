@@ -115,7 +115,8 @@ public record SocialLocalization(
             String notOpen,
             String promoted,
             String demoted,
-            String invalidRoleChange
+            String invalidRoleChange,
+            String renamed
     ) {}
 
     public record ChannelMessages(
@@ -150,6 +151,7 @@ public record SocialLocalization(
             String promoted,
             String demoted,
             String ownerTransferred,
-            String infoFormat
+            String infoFormat,
+            String renamed
     ) {}
 }

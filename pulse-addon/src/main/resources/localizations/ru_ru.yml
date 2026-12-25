@@ -95,6 +95,7 @@ party:
   promoted: "<fcolor:1>✦ <fcolor:2><target><fcolor:1> повышен до модератора группы"
   demoted: "<fcolor:1>✦ <fcolor:2><target><fcolor:1> понижен до участника группы"
   invalid_role_change: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Нельзя изменить роль этого игрока"
+  renamed: "<fcolor:1>✦ Группа переименована в <fcolor:2><party>"
 
 channel:
   created: "<fcolor:1>✦ Создан канал <fcolor:2><channel><fcolor:1> [<tag>]"
@@ -129,3 +130,4 @@ channel:
   demoted: "<fcolor:1>✦ <fcolor:2><target><fcolor:1> понижен до участника канала <fcolor:2><channel>"
   owner_transferred: "<fcolor:1>✦ Владение каналом <fcolor:2><channel><fcolor:1> передано игроку <fcolor:2><target>"
   info_format: "<fcolor:2>▋ Канал <channel> <color:#929493>[<tag>]</color><br><fcolor:1>Владелец: <fcolor:2><owner><br><fcolor:1>Доступ: <fcolor:2><visibility><br><fcolor:1>Участники (<size>): <members>"
+  renamed: "<fcolor:1>✦ Канал <fcolor:2><old_channel><fcolor:1> переименован в <fcolor:2><channel><fcolor:1> [<tag>]"

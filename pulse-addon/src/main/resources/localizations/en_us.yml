@@ -95,6 +95,7 @@ party:
   promoted: "<fcolor:1>✦ <fcolor:2><target><fcolor:1> promoted to party moderator"
   demoted: "<fcolor:1>✦ <fcolor:2><target><fcolor:1> demoted to party member"
   invalid_role_change: "<color:#ff7171><sprite_or:⁉:gui:icon/chat_modified>Cannot change that player's role"
+  renamed: "<fcolor:1>✦ Party renamed to <fcolor:2><party>"
 
 channel:
   created: "<fcolor:1>✦ Created channel <fcolor:2><channel><fcolor:1> [<tag>]"
@@ -129,3 +130,4 @@ channel:
   demoted: "<fcolor:1>✦ <fcolor:2><target><fcolor:1> demoted to member in <fcolor:2><channel>"
   owner_transferred: "<fcolor:1>✦ Ownership of <fcolor:2><channel><fcolor:1> transferred to <fcolor:2><target>"
   info_format: "<fcolor:2>▋ Channel <channel> <color:#929493>[<tag>]</color><br><fcolor:1>Owner: <fcolor:2><owner><br><fcolor:1>Access: <fcolor:2><visibility><br><fcolor:1>Members (<size>): <members>"
+  renamed: "<fcolor:1>✦ Channel <fcolor:2><old_channel><fcolor:1> renamed to <fcolor:2><channel><fcolor:1> [<tag>]"

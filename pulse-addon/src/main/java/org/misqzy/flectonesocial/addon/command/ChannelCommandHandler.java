@@ -49,6 +49,13 @@ final class ChannelCommandHandler {
                 }
                 handleCreate(actor, arg1, arg2, SocialCommandSupport.firstToken(rest));
             }
+            case "rename" -> {
+                if (arg1 == null || arg2 == null) {
+                    support.sendUsage(actor, root + " rename", root + " rename <channel> <newName> [newTag]");
+                } else {
+                    handleRename(actor, arg1, arg2, SocialCommandSupport.firstToken(rest));
+                }
+            }
             case "join" -> {
                 if (arg1 == null) support.sendUsage(actor, root + " join", root + " join <channel> [password]");
                 else handleJoin(actor, arg1, arg2);
@@ -102,7 +109,7 @@ final class ChannelCommandHandler {
                 else handleChat(actor, arg1, SocialCommandSupport.joinArgs(arg2, rest));
             }
             case "list" -> handleList(actor, root, SocialCommandSupport.parsePageOrInvalid(arg1));
-            default -> support.sendUsage(actor, root, root + " <create|join|leave|delete|invite|kick|mute|promote|demote|transfer|visibility|password|info|list|chat>");
+            default -> support.sendUsage(actor, root, root + " <create|rename|join|leave|delete|invite|kick|mute|promote|demote|transfer|visibility|password|info|list|chat>");
         }
     }
 
@@ -121,6 +128,33 @@ final class ChannelCommandHandler {
                         Map.of("max", String.valueOf(maxLen)));
                 case ALREADY_EXISTS -> support.sender.sendSystem(actor, loc -> loc.channel().alreadyExists(), Map.of("channel", name));
                 case MAX_CHANNELS_OWNED -> support.sender.sendSystem(actor, loc -> loc.channel().limitReached(), Map.of());
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                case STORAGE_ERROR -> support.sender.sendSystem(actor, SocialLocalization::storageError, Map.of());
+                default -> {}
+            }
+        });
+    }
+
+    private void handleRename(FPlayer actor, String oldName, String newName, String newTag) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            String previousDisplay = support.core.channels().getChannel(oldName)
+                    .map(CustomChannel::name)
+                    .orElse(oldName);
+            var res = support.core.channels().renameChannel(actor.uuid(), oldName, newName, newTag);
+            int maxLen = Math.min(Math.max(2, support.core.featureConfig().maxChannelNameLength()), ChannelService.MAX_SQL_NAME_LENGTH);
+            switch (res.status()) {
+                case SUCCESS -> support.sender.sendSystem(actor, loc -> loc.channel().renamed(),
+                        Map.of(
+                                "old_channel", previousDisplay,
+                                "channel", res.channel().name(),
+                                "tag", res.channel().tag()
+                        ));
+                case NOT_FOUND -> support.sender.sendSystem(actor, loc -> loc.channel().notFound(), Map.of("channel", oldName));
+                case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                case INVALID_NAME -> support.sender.sendSystem(actor, loc -> loc.channel().invalidName(),
+                        Map.of("max", String.valueOf(maxLen)));
+                case ALREADY_EXISTS -> support.sender.sendSystem(actor, loc -> loc.channel().alreadyExists(), Map.of("channel", newName));
                 case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
                 case STORAGE_ERROR -> support.sender.sendSystem(actor, SocialLocalization::storageError, Map.of());
                 default -> {}
@@ -192,8 +226,8 @@ final class ChannelCommandHandler {
     private void handleInvite(FPlayer actor, String channelName, String targetName) {
         if (actor.isConsole()) return;
         support.runAsync(() -> {
-            FPlayer target = support.resolvePlayer(targetName);
-            if (target == null || !target.isOnline()) {
+            FPlayer target = support.resolveLivePlayer(targetName);
+            if (target == null || !target.isOnline() || !support.canSee(actor, target)) {
                 support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
                 return;
             }

@@ -1,5 +1,6 @@
 package org.misqzy.flectonesocial.addon.bridge;
 
+import net.flectone.pulse.constant.SettingText;
 import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.module.command.spy.SpyModule;
 import net.flectone.pulse.platform.adapter.PlatformPlayerAdapter;
@@ -10,8 +11,10 @@ import org.misqzy.flectonesocial.addon.config.SocialLocalization;
 import org.misqzy.flectonesocial.common.config.SocialFeatureConfig;
 import org.misqzy.flectonesocial.common.di.SocialCore;
 import org.misqzy.flectonesocial.common.domain.ChannelMember;
+import org.misqzy.flectonesocial.common.domain.ChatMode;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 import org.misqzy.flectonesocial.common.domain.Party;
+import org.misqzy.flectonesocial.common.domain.SocialSettings;
 import org.misqzy.flectonesocial.common.event.SocialEventListener;
 import org.misqzy.flectonesocial.common.network.SyncMessage;
 
@@ -244,6 +247,14 @@ public final class SocialChatDispatcher {
             }
         } else if (message instanceof SyncMessage.PartyNotice m) {
             deliverPartyNoticeLocal(m.recipients(), m.kind(), m.subject());
+            if (m.kind() == SyncMessage.PartyNoticeKind.KICKED
+                    || m.kind() == SyncMessage.PartyNoticeKind.DISBANDED) {
+                clearStalePartyChatAsync();
+            }
+        } else if (message instanceof SyncMessage.PartyUpdated || message instanceof SyncMessage.PartyDisbanded) {
+            clearStalePartyChatAsync();
+        } else if (message instanceof SyncMessage.ChannelInvalidated m) {
+            clearStaleChannelChatAsync(m.normalizedChannelName(), m.deleted());
         } else if (message instanceof SyncMessage.ChannelInviteSent m) {
             FPlayer target = players.getFPlayer(m.targetUuid());
             if (isLocalPlayer(target)) {
@@ -268,11 +279,13 @@ public final class SocialChatDispatcher {
             case DEMOTED -> loc -> loc.party().demoted();
             case OPENED -> loc -> loc.party().opened();
             case CLOSED -> loc -> loc.party().closed();
+            case RENAMED -> loc -> loc.party().renamed();
         };
         Map<String, String> placeholders = switch (kind) {
             case JOINED, LEFT -> Map.of("player", safeSubject);
             case KICKED, LEADER_TRANSFERRED, PROMOTED, DEMOTED -> Map.of("target", safeSubject);
             case OPENED -> Map.of("leader", safeSubject);
+            case RENAMED -> Map.of("party", safeSubject);
             case DISBANDED, CLOSED -> Map.of();
         };
 
@@ -302,12 +315,21 @@ public final class SocialChatDispatcher {
     private Set<FPlayer> deliverFriendChatLocal(UUID senderUuid, FPlayer senderPlayer, String senderName, String message) {
         FPlayerService players = this.fPlayerService;
         if (players == null) return Set.of();
-        Set<UUID> friendUuids = core.friends().getCachedFriendUuids(senderUuid);
         Set<FPlayer> receivers = new LinkedHashSet<>();
         if (isLocalPlayer(senderPlayer)) {
             receivers.add(senderPlayer);
         }
-        for (UUID friendUuid : friendUuids) {
+        // Check every local player's own loaded friends cache (works even when senderUuid is on another server!)
+        for (FPlayer local : players.getPlatformFPlayers()) {
+            if (local == null || local.isUnknown() || local.isConsole()) continue;
+            if (local.uuid().equals(senderUuid)) {
+                receivers.add(local);
+            } else if (core.friends().areFriendsCached(local.uuid(), senderUuid) && !isIgnoredBy(local, senderPlayer)) {
+                receivers.add(local);
+            }
+        }
+        // Fallback for local sender cache (e.g. single-server or test mocks without getPlatformFPlayers)
+        for (UUID friendUuid : core.friends().getCachedFriendUuids(senderUuid)) {
             FPlayer friend = players.getFPlayer(friendUuid);
             if (isLocalPlayer(friend) && !isIgnoredBy(friend, senderPlayer)) {
                 receivers.add(friend);
@@ -340,11 +362,24 @@ public final class SocialChatDispatcher {
         SocialService pulseSocial = this.pulseSocialService;
         boolean respectVanish = core.featureConfig().respectVanish();
 
-        Set<UUID> friends = core.friends().getCachedFriendUuids(playerUuid);
-        for (UUID friendUuid : friends) {
+        Set<FPlayer> localFriends = new LinkedHashSet<>();
+        // Check every local player's own loaded friends cache (works even when playerUuid is on another server!)
+        for (FPlayer local : players.getPlatformFPlayers()) {
+            if (local == null || local.isUnknown() || local.isConsole()) continue;
+            if (local.uuid().equals(playerUuid)) continue;
+            if (core.friends().areFriendsCached(local.uuid(), playerUuid)) {
+                localFriends.add(local);
+            }
+        }
+        for (UUID friendUuid : core.friends().getCachedFriendUuids(playerUuid)) {
             FPlayer friend = players.getFPlayer(friendUuid);
-            if (!isLocalPlayer(friend)) continue;
-            boolean notifyEnabled = core.friends().getCachedSettings(friendUuid)
+            if (isLocalPlayer(friend)) {
+                localFriends.add(friend);
+            }
+        }
+
+        for (FPlayer friend : localFriends) {
+            boolean notifyEnabled = core.friends().getCachedSettings(friend.uuid())
                     .map(s -> s.friendNotifyEnabled())
                     .orElse(true);
             if (!notifyEnabled) continue;
@@ -357,6 +392,51 @@ public final class SocialChatDispatcher {
                     online ? loc -> loc.friend().joinNotify() : loc -> loc.friend().quitNotify(),
                     Map.of("player", playerName));
         }
+    }
+
+    private void clearStalePartyChatAsync() {
+        FPlayerService players = this.fPlayerService;
+        if (players == null) return;
+        core.platform().scheduler().runAsync(() -> {
+            SocialService pulseSocial = this.pulseSocialService;
+            for (FPlayer local : players.getPlatformFPlayers()) {
+                if (local == null || local.isUnknown() || local.isConsole()) continue;
+                if (core.parties().getPartyOf(local.uuid()).isPresent()) continue;
+
+                if (pulseSocial != null
+                        && PulseChatRegistrar.CHAT_PARTY.equalsIgnoreCase(pulseSocial.getSetting(local, SettingText.CHAT_NAME))) {
+                    pulseSocial.saveSetting(local, SettingText.CHAT_NAME, null);
+                }
+                SocialSettings cached = core.friends().getCachedSettings(local.uuid()).orElse(null);
+                if (cached != null && cached.chatMode() == ChatMode.PARTY) {
+                    core.friends().setChatMode(local.uuid(), local.name(), ChatMode.DEFAULT, cached.activeChannelName());
+                }
+            }
+        });
+    }
+
+    private void clearStaleChannelChatAsync(String normalizedChannelName, boolean deleted) {
+        FPlayerService players = this.fPlayerService;
+        if (players == null || normalizedChannelName == null || normalizedChannelName.isBlank()) return;
+        core.platform().scheduler().runAsync(() -> {
+            SocialService pulseSocial = this.pulseSocialService;
+            Optional<CustomChannel> channelOpt = deleted
+                    ? Optional.empty()
+                    : core.channels().getChannel(normalizedChannelName);
+            for (FPlayer local : players.getPlatformFPlayers()) {
+                if (local == null || local.isUnknown() || local.isConsole()) continue;
+                SocialSettings cached = core.friends().getCachedSettings(local.uuid()).orElse(null);
+                if (cached == null || !normalizedChannelName.equalsIgnoreCase(cached.activeChannelName())) continue;
+                if (!deleted && channelOpt.map(c -> c.isMember(local.uuid())).orElse(false)) continue;
+
+                ChatMode nextMode = cached.chatMode() == ChatMode.CHANNEL ? ChatMode.DEFAULT : cached.chatMode();
+                core.friends().setChatMode(local.uuid(), local.name(), nextMode, null);
+                if (pulseSocial != null
+                        && PulseChatRegistrar.CHAT_CHANNEL.equalsIgnoreCase(pulseSocial.getSetting(local, SettingText.CHAT_NAME))) {
+                    pulseSocial.saveSetting(local, SettingText.CHAT_NAME, null);
+                }
+            }
+        });
     }
 
     private boolean isMuted(FPlayer author, SocialFeatureConfig cfg) {

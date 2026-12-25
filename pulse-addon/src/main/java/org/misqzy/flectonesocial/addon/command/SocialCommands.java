@@ -71,11 +71,11 @@ public final class SocialCommands {
             "add", "accept", "deny", "remove", "list", "requests", "toggle", "chat"
     );
     static final List<String> PARTY_ACTIONS = List.of(
-            "create", "invite", "accept", "open", "join", "leave", "kick",
+            "create", "rename", "invite", "accept", "open", "join", "leave", "kick",
             "promote", "demote", "transfer", "disband", "list", "chat"
     );
     static final List<String> CHANNEL_ACTIONS = List.of(
-            "create", "join", "leave", "delete", "invite", "kick", "mute",
+            "create", "rename", "join", "leave", "delete", "invite", "kick", "mute",
             "promote", "demote", "transfer", "visibility", "password", "info", "list", "chat"
     );
     static final List<String> ADMIN_ACTIONS = List.of("reload", "status");
@@ -169,7 +169,9 @@ public final class SocialCommands {
                 .handler(ctx -> {
                     String action = ctx.getOrDefault(typePrompt, "list");
                     String rawArgs = ctx.getOrDefault(valuePrompt, null);
-                    if ("create".equalsIgnoreCase(action) || "chat".equalsIgnoreCase(action)) {
+                    if ("create".equalsIgnoreCase(action)
+                            || "rename".equalsIgnoreCase(action)
+                            || "chat".equalsIgnoreCase(action)) {
                         partyHandler.dispatch(ctx.sender(), root, action, rawArgs, null);
                     } else {
                         ParsedArgs a = splitArgs(rawArgs);
@@ -307,7 +309,7 @@ public final class SocialCommands {
                     case "join" -> listJoinableChannels(actor, prefix);
                     case "leave", "chat" -> listJoinedChannels(actor, prefix);
                     case "info" -> listInfoChannels(actor, prefix);
-                    case "delete", "invite", "kick", "mute", "promote", "demote", "transfer", "visibility", "password" ->
+                    case "delete", "rename", "invite", "kick", "mute", "promote", "demote", "transfer", "visibility", "password" ->
                             listModeratedChannels(actor, prefix);
                     case "list" -> pageSuggestions(support.core.channels().getPublicChannels().size(),
                             support.commandConfig.get().safeChannel().safePerPage(), prefix);

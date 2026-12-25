@@ -225,6 +225,25 @@ final class SocialCommandSupport {
         return (fp == null || fp.isUnknown()) ? null : fp;
     }
 
+    /**
+     * Resolves a player by name with live cross-server DB online status in proxy mode
+     * so invites work reliably when the target is connected to another backend server.
+     */
+    FPlayer resolveLivePlayer(String name) {
+        FPlayer fp = fPlayerService.getFPlayer(name);
+        if (fp != null && !fp.isUnknown() && fp.isOnline()) return fp;
+        if (proxyRegistry != null && proxyRegistry.hasEnabledProxy()) {
+            UUID uuid = (fp != null && !fp.isUnknown())
+                    ? fp.uuid()
+                    : core.friends().resolveUuidByName(name).orElse(null);
+            if (uuid != null) {
+                FPlayer dbFp = fPlayerService.getFPlayerFromDatabase(uuid);
+                if (dbFp != null && !dbFp.isUnknown()) return dbFp;
+            }
+        }
+        return (fp == null || fp.isUnknown()) ? null : fp;
+    }
+
     Optional<UUID> resolveUuid(String name) {
         FPlayer fp = fPlayerService.getFPlayer(name);
         if (fp != null && !fp.isUnknown()) return Optional.of(fp.uuid());

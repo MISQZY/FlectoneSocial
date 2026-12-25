@@ -39,6 +39,11 @@ final class PartyCommandHandler {
         }
         switch (action) {
             case "create" -> handleCreate(actor, SocialCommandSupport.joinArgs(arg1, rest));
+            case "rename" -> {
+                String newName = SocialCommandSupport.joinArgs(arg1, rest);
+                if (newName == null || newName.isBlank()) support.sendUsage(actor, root + " rename", root + " rename <name>");
+                else handleRename(actor, newName);
+            }
             case "invite" -> {
                 if (arg1 == null) support.sendUsage(actor, root + " invite", root + " invite <player>");
                 else handleInvite(actor, arg1);
@@ -69,7 +74,7 @@ final class PartyCommandHandler {
             case "disband" -> handleDisband(actor);
             case "list" -> handleList(actor, root, SocialCommandSupport.parsePageOrInvalid(arg1));
             case "chat" -> handleChat(actor, SocialCommandSupport.joinArgs(arg1, rest));
-            default -> support.sendUsage(actor, root, root + " <create|invite|accept|open|join|leave|kick|promote|demote|transfer|disband|list|chat>");
+            default -> support.sendUsage(actor, root, root + " <create|rename|invite|accept|open|join|leave|kick|promote|demote|transfer|disband|list|chat>");
         }
     }
 
@@ -87,11 +92,25 @@ final class PartyCommandHandler {
         });
     }
 
+    private void handleRename(FPlayer actor, String newName) {
+        if (actor.isConsole()) return;
+        support.runAsync(() -> {
+            var res = support.core.parties().renameParty(actor.uuid(), newName);
+            switch (res.status()) {
+                case SUCCESS -> support.notifyParty(res.party(), SyncMessage.PartyNoticeKind.RENAMED, res.party().name());
+                case NOT_IN_PARTY -> support.sender.sendSystem(actor, loc -> loc.party().notInParty(), Map.of());
+                case NO_PERMISSION -> support.sender.sendSystem(actor, SocialLocalization::noPermission, Map.of());
+                case FEATURE_DISABLED -> support.sender.sendSystem(actor, SocialLocalization::featureDisabled, Map.of());
+                default -> {}
+            }
+        });
+    }
+
     private void handleInvite(FPlayer actor, String targetName) {
         if (actor.isConsole()) return;
         support.runAsync(() -> {
-            FPlayer target = support.resolvePlayer(targetName);
-            if (target == null || !target.isOnline()) {
+            FPlayer target = support.resolveLivePlayer(targetName);
+            if (target == null || !target.isOnline() || !support.canSee(actor, target)) {
                 support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
                 return;
             }

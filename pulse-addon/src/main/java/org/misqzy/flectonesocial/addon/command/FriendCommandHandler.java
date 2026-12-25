@@ -65,7 +65,7 @@ final class FriendCommandHandler {
     private void handleAdd(FPlayer actor, String targetName) {
         if (actor.isConsole()) return;
         support.runAsync(() -> {
-            FPlayer target = support.resolvePlayer(targetName);
+            FPlayer target = support.resolveLivePlayer(targetName);
             if (target == null) {
                 support.sender.sendSystem(actor, SocialLocalization::playerNotFound, Map.of("target", targetName));
                 return;
