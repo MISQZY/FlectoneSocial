@@ -27,9 +27,17 @@ public final class PulseLimitResolver implements LimitResolver {
     public static final String PARTY_SIZE_PREFIX = "flectonesocial.party.size.";
     public static final String CHANNELS_PREFIX = "flectonesocial.channels.limit.";
 
+    private record SortedTiers(
+            SocialAddonConfig source,
+            List<Integer> friendsDesc,
+            List<Integer> partySizeDesc,
+            List<Integer> channelsDesc
+    ) {}
+
     private final Supplier<FPlayerService> fPlayerServiceSupplier;
     private final Supplier<PermissionChecker> permissionCheckerSupplier;
     private final Supplier<SocialAddonConfig> configSupplier;
+    private volatile SortedTiers cachedTiers;
 
     public PulseLimitResolver(Supplier<FPlayerService> fPlayerServiceSupplier,
                               Supplier<PermissionChecker> permissionCheckerSupplier,
@@ -41,20 +49,46 @@ public final class PulseLimitResolver implements LimitResolver {
 
     @Override
     public int maxFriends(UUID playerUuid, int fallbackDefault) {
-        return resolveViaChecker(playerUuid, FRIENDS_PREFIX, configSupplier.get().safeLimits().safeFriendsTiers(), fallbackDefault);
+        return resolveViaChecker(playerUuid, FRIENDS_PREFIX, sortedTiers().friendsDesc(), fallbackDefault);
     }
 
     @Override
     public int maxPartySize(UUID leaderUuid, int fallbackDefault) {
-        return resolveViaChecker(leaderUuid, PARTY_SIZE_PREFIX, configSupplier.get().safeLimits().safePartySizeTiers(), fallbackDefault);
+        return resolveViaChecker(leaderUuid, PARTY_SIZE_PREFIX, sortedTiers().partySizeDesc(), fallbackDefault);
     }
 
     @Override
     public int maxChannelsOwned(UUID playerUuid, int fallbackDefault) {
-        return resolveViaChecker(playerUuid, CHANNELS_PREFIX, configSupplier.get().safeLimits().safeChannelsTiers(), fallbackDefault);
+        return resolveViaChecker(playerUuid, CHANNELS_PREFIX, sortedTiers().channelsDesc(), fallbackDefault);
     }
 
-    private int resolveViaChecker(UUID playerUuid, String prefix, List<Integer> tiers, int fallbackDefault) {
+    private SortedTiers sortedTiers() {
+        SocialAddonConfig cfg = configSupplier.get();
+        SortedTiers current = this.cachedTiers;
+        if (current != null && current.source() == cfg) {
+            return current;
+        }
+        SocialAddonConfig.Limits limits = cfg != null ? cfg.safeLimits() : new SocialAddonConfig.Limits(null, null, null);
+        SortedTiers built = new SortedTiers(
+                cfg,
+                sortDescending(limits.safeFriendsTiers()),
+                sortDescending(limits.safePartySizeTiers()),
+                sortDescending(limits.safeChannelsTiers())
+        );
+        this.cachedTiers = built;
+        return built;
+    }
+
+    private static List<Integer> sortDescending(List<Integer> tiers) {
+        List<Integer> sorted = new ArrayList<>(tiers.size());
+        for (Integer tier : tiers) {
+            if (tier != null && tier > 0) sorted.add(tier);
+        }
+        sorted.sort(Comparator.reverseOrder());
+        return List.copyOf(sorted);
+    }
+
+    private int resolveViaChecker(UUID playerUuid, String prefix, List<Integer> sortedDescTiers, int fallbackDefault) {
         if (playerUuid == null) return fallbackDefault;
         FPlayerService players = fPlayerServiceSupplier.get();
         PermissionChecker checker = permissionCheckerSupplier.get();
@@ -67,10 +101,8 @@ public final class PulseLimitResolver implements LimitResolver {
             return 0;
         }
 
-        List<Integer> sortedDesc = new ArrayList<>(tiers);
-        sortedDesc.sort(Comparator.reverseOrder());
-        for (Integer tier : sortedDesc) {
-            if (tier != null && tier > 0 && checker.check(fPlayer, prefix + tier)) {
+        for (Integer tier : sortedDescTiers) {
+            if (checker.check(fPlayer, prefix + tier)) {
                 return tier;
             }
         }

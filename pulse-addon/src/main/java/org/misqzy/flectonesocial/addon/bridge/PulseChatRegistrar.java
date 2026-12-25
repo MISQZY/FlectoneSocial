@@ -63,6 +63,18 @@ public final class PulseChatRegistrar {
     private static final String RU_CHANNEL_MENU = "<fcolor:2>Чат канала<br><fcolor:1>Ты будешь писать в <fcolor:2>активный канал";
     private static final String EN_CHANNEL_MENU = "<fcolor:2>Channel chat<br><fcolor:1>Your messages will go to your <fcolor:2>active channel";
 
+    private record ChatSpec(
+            String key,
+            boolean enabled,
+            String trigger,
+            String menuMaterial,
+            String enFormat,
+            String ruFormat,
+            String enMenu,
+            String ruMenu,
+            Permission.Message.Chat.Type defaultPerm
+    ) {}
+
     private PulseChatRegistrar() {}
 
     public static void registerChats(FileFacade fileFacade,
@@ -71,13 +83,17 @@ public final class PulseChatRegistrar {
                                      SocialPermissionConfig permCfg) {
         if (fileFacade == null || addonCfg == null) return;
 
-        SocialAddonConfig.Parties parties = addonCfg.safeParties();
-        SocialAddonConfig.Friends friends = addonCfg.safeFriends();
-        SocialAddonConfig.Channels channels = addonCfg.safeChannels();
-
-        Permission.Message.Chat.Type defaultPartyPerm = buildChatPermission(permCfg.safeParty(), CHAT_PARTY);
-        Permission.Message.Chat.Type defaultFriendsPerm = buildChatPermission(permCfg.safeFriend(), CHAT_FRIENDS);
-        Permission.Message.Chat.Type defaultChannelPerm = buildChatPermission(permCfg.safeChannel(), CHAT_CHANNEL);
+        List<ChatSpec> specs = List.of(
+                new ChatSpec(CHAT_PARTY, addonCfg.safeParties().enable(), DEFAULT_PARTY_TRIGGER, "CYAN_DYE",
+                        EN_PARTY_FORMAT, RU_PARTY_FORMAT, EN_PARTY_MENU, RU_PARTY_MENU,
+                        buildChatPermission(permCfg.safeParty(), CHAT_PARTY)),
+                new ChatSpec(CHAT_FRIENDS, addonCfg.safeFriends().enable(), DEFAULT_FRIENDS_TRIGGER, "LIME_DYE",
+                        EN_FRIENDS_FORMAT, RU_FRIENDS_FORMAT, EN_FRIENDS_MENU, RU_FRIENDS_MENU,
+                        buildChatPermission(permCfg.safeFriend(), CHAT_FRIENDS)),
+                new ChatSpec(CHAT_CHANNEL, addonCfg.safeChannels().enable(), DEFAULT_CHANNEL_TRIGGER, "LIGHT_BLUE_DYE",
+                        EN_CHANNEL_FORMAT, RU_CHANNEL_FORMAT, EN_CHANNEL_MENU, RU_CHANNEL_MENU,
+                        buildChatPermission(permCfg.safeChannel(), CHAT_CHANNEL))
+        );
 
         AtomicBoolean dirty = new AtomicBoolean(false);
 
@@ -85,34 +101,22 @@ public final class PulseChatRegistrar {
             // 1. message.yml -> chat.types
             Message.Chat chatCfg = pack.message().chat();
             Map<String, Message.Chat.Type> chatTypes = new LinkedHashMap<>(chatCfg.types());
-            if (parties.enable() && !chatTypes.containsKey(CHAT_PARTY)) {
-                chatTypes.put(CHAT_PARTY, buildChatType(true, DEFAULT_PARTY_TRIGGER));
-                dirty.set(true);
-            }
-            if (friends.enable() && !chatTypes.containsKey(CHAT_FRIENDS)) {
-                chatTypes.put(CHAT_FRIENDS, buildChatType(true, DEFAULT_FRIENDS_TRIGGER));
-                dirty.set(true);
-            }
-            if (channels.enable() && !chatTypes.containsKey(CHAT_CHANNEL)) {
-                chatTypes.put(CHAT_CHANNEL, buildChatType(true, DEFAULT_CHANNEL_TRIGGER));
-                dirty.set(true);
+            for (ChatSpec spec : specs) {
+                if (spec.enabled() && !chatTypes.containsKey(spec.key())) {
+                    chatTypes.put(spec.key(), buildChatType(true, spec.trigger()));
+                    dirty.set(true);
+                }
             }
             Message updatedMessage = pack.message().withChat(chatCfg.withTypes(chatTypes));
 
             // 2. permission.yml -> message.chat.types
             Permission.Message.Chat permChat = pack.permission().message().chat();
             Map<String, Permission.Message.Chat.Type> permTypes = new LinkedHashMap<>(permChat.types());
-            if (parties.enable() && !permTypes.containsKey(CHAT_PARTY)) {
-                permTypes.put(CHAT_PARTY, defaultPartyPerm);
-                dirty.set(true);
-            }
-            if (friends.enable() && !permTypes.containsKey(CHAT_FRIENDS)) {
-                permTypes.put(CHAT_FRIENDS, defaultFriendsPerm);
-                dirty.set(true);
-            }
-            if (channels.enable() && !permTypes.containsKey(CHAT_CHANNEL)) {
-                permTypes.put(CHAT_CHANNEL, defaultChannelPerm);
-                dirty.set(true);
+            for (ChatSpec spec : specs) {
+                if (spec.enabled() && !permTypes.containsKey(spec.key())) {
+                    permTypes.put(spec.key(), spec.defaultPerm());
+                    dirty.set(true);
+                }
             }
             Permission updatedPermission = pack.permission().withMessage(
                     pack.permission().message().withChat(permChat.withTypes(permTypes))
@@ -122,17 +126,11 @@ public final class PulseChatRegistrar {
             Command.Chatsetting chatsetting = pack.command().chatsetting();
             Command.Chatsetting.Menu.Chat menuChat = chatsetting.menu().chat();
             List<Command.Chatsetting.Menu.Chat.Type> menuTypes = new ArrayList<>(menuChat.types());
-            if (parties.enable() && !hasMenuChat(menuTypes, CHAT_PARTY)) {
-                menuTypes.add(new Command.Chatsetting.Menu.Chat.Type(CHAT_PARTY, "CYAN_DYE"));
-                dirty.set(true);
-            }
-            if (friends.enable() && !hasMenuChat(menuTypes, CHAT_FRIENDS)) {
-                menuTypes.add(new Command.Chatsetting.Menu.Chat.Type(CHAT_FRIENDS, "LIME_DYE"));
-                dirty.set(true);
-            }
-            if (channels.enable() && !hasMenuChat(menuTypes, CHAT_CHANNEL)) {
-                menuTypes.add(new Command.Chatsetting.Menu.Chat.Type(CHAT_CHANNEL, "LIGHT_BLUE_DYE"));
-                dirty.set(true);
+            for (ChatSpec spec : specs) {
+                if (spec.enabled() && !hasMenuChat(menuTypes, spec.key())) {
+                    menuTypes.add(new Command.Chatsetting.Menu.Chat.Type(spec.key(), spec.menuMaterial()));
+                    dirty.set(true);
+                }
             }
             Command updatedCommand = pack.command().withChatsetting(
                     chatsetting.withMenu(chatsetting.menu().withChat(menuChat.withTypes(menuTypes)))
@@ -142,21 +140,15 @@ public final class PulseChatRegistrar {
             Map<String, Localization> updatedLocalizations = new LinkedHashMap<>();
             for (Map.Entry<String, Localization> entry : pack.localizations().entrySet()) {
                 String localeKey = entry.getKey();
-                boolean russian = localeKey != null && localeKey.toLowerCase(Locale.ROOT).contains("ru");
+                boolean russian = localeKey != null && localeKey.toLowerCase(Locale.ROOT).startsWith("ru");
                 Localization loc = entry.getValue();
 
                 Map<String, String> locChatTypes = new LinkedHashMap<>(loc.message().chat().types());
-                if (parties.enable() && !locChatTypes.containsKey(CHAT_PARTY)) {
-                    locChatTypes.put(CHAT_PARTY, russian ? RU_PARTY_FORMAT : EN_PARTY_FORMAT);
-                    dirty.set(true);
-                }
-                if (friends.enable() && !locChatTypes.containsKey(CHAT_FRIENDS)) {
-                    locChatTypes.put(CHAT_FRIENDS, russian ? RU_FRIENDS_FORMAT : EN_FRIENDS_FORMAT);
-                    dirty.set(true);
-                }
-                if (channels.enable() && !locChatTypes.containsKey(CHAT_CHANNEL)) {
-                    locChatTypes.put(CHAT_CHANNEL, russian ? RU_CHANNEL_FORMAT : EN_CHANNEL_FORMAT);
-                    dirty.set(true);
+                for (ChatSpec spec : specs) {
+                    if (spec.enabled() && !locChatTypes.containsKey(spec.key())) {
+                        locChatTypes.put(spec.key(), russian ? spec.ruFormat() : spec.enFormat());
+                        dirty.set(true);
+                    }
                 }
                 Localization withChatLoc = loc.withMessage(
                         loc.message().withChat(loc.message().chat().withTypes(locChatTypes))
@@ -164,17 +156,11 @@ public final class PulseChatRegistrar {
 
                 Localization.Command.Chatsetting.Menu.SubMenu locMenuChat = withChatLoc.command().chatsetting().menu().chat();
                 Map<String, String> menuLocTypes = new LinkedHashMap<>(locMenuChat.types());
-                if (parties.enable() && !menuLocTypes.containsKey(CHAT_PARTY)) {
-                    menuLocTypes.put(CHAT_PARTY, russian ? RU_PARTY_MENU : EN_PARTY_MENU);
-                    dirty.set(true);
-                }
-                if (friends.enable() && !menuLocTypes.containsKey(CHAT_FRIENDS)) {
-                    menuLocTypes.put(CHAT_FRIENDS, russian ? RU_FRIENDS_MENU : EN_FRIENDS_MENU);
-                    dirty.set(true);
-                }
-                if (channels.enable() && !menuLocTypes.containsKey(CHAT_CHANNEL)) {
-                    menuLocTypes.put(CHAT_CHANNEL, russian ? RU_CHANNEL_MENU : EN_CHANNEL_MENU);
-                    dirty.set(true);
+                for (ChatSpec spec : specs) {
+                    if (spec.enabled() && !menuLocTypes.containsKey(spec.key())) {
+                        menuLocTypes.put(spec.key(), russian ? spec.ruMenu() : spec.enMenu());
+                        dirty.set(true);
+                    }
                 }
                 Localization fullyUpdated = withChatLoc.withCommand(
                         withChatLoc.command().withChatsetting(
@@ -203,14 +189,10 @@ public final class PulseChatRegistrar {
 
         if (permissionRegistry != null) {
             Map<String, Permission.Message.Chat.Type> activePerms = fileFacade.permission().message().chat().types();
-            if (parties.enable()) {
-                registerChatPerm(permissionRegistry, activePerms.getOrDefault(CHAT_PARTY, defaultPartyPerm));
-            }
-            if (friends.enable()) {
-                registerChatPerm(permissionRegistry, activePerms.getOrDefault(CHAT_FRIENDS, defaultFriendsPerm));
-            }
-            if (channels.enable()) {
-                registerChatPerm(permissionRegistry, activePerms.getOrDefault(CHAT_CHANNEL, defaultChannelPerm));
+            for (ChatSpec spec : specs) {
+                if (spec.enabled()) {
+                    registerChatPerm(permissionRegistry, activePerms.getOrDefault(spec.key(), spec.defaultPerm()));
+                }
             }
         }
     }

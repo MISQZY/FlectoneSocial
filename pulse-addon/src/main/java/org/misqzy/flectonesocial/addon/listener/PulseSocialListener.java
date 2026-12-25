@@ -3,6 +3,7 @@ package org.misqzy.flectonesocial.addon.listener;
 import net.flectone.pulse.annotation.Pulse;
 import net.flectone.pulse.constant.MessageFlag;
 import net.flectone.pulse.constant.ModuleName;
+import net.flectone.pulse.constant.SettingText;
 import net.flectone.pulse.library.adventure.text.Component;
 import net.flectone.pulse.library.adventure.text.minimessage.tag.Tag;
 import net.flectone.pulse.library.adventure.text.minimessage.tag.resolver.TagResolver;
@@ -18,6 +19,7 @@ import net.flectone.pulse.model.event.message.context.MessageContext;
 import net.flectone.pulse.model.event.message.context.StringMessageContext;
 import net.flectone.pulse.model.event.player.PlayerJoinEvent;
 import net.flectone.pulse.model.event.player.PlayerQuitEvent;
+import net.flectone.pulse.module.command.spy.model.SpyMessageContext;
 import net.flectone.pulse.module.message.chat.model.ChatMessageContext;
 import net.flectone.pulse.pipeline.MessagePipeline;
 import net.flectone.pulse.platform.registry.ProxyRegistry;
@@ -25,7 +27,10 @@ import net.flectone.pulse.service.FPlayerService;
 import net.flectone.pulse.service.PlayerSwitchService;
 import net.flectone.pulse.service.SocialService;
 import net.flectone.pulse.util.payload.ProxyPayload;
+import org.misqzy.flectonesocial.addon.bridge.NetworkPresenceCache;
 import org.misqzy.flectonesocial.addon.bridge.PulseChatRegistrar;
+import org.misqzy.flectonesocial.addon.bridge.PulsePlayerLookup;
+import org.misqzy.flectonesocial.addon.bridge.RelationalPlaceholderFormatter;
 import org.misqzy.flectonesocial.addon.bridge.SocialChatDispatcher;
 import org.misqzy.flectonesocial.addon.config.SocialMessageConfig;
 import org.misqzy.flectonesocial.common.di.SocialCore;
@@ -37,9 +42,13 @@ import org.misqzy.flectonesocial.common.service.SocialChatRouter;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -56,6 +65,17 @@ public final class PulseSocialListener implements PulseListener {
 
     private static final String SAME_PARTY_TAG = "<same_party>";
     private static final String SAME_FRIEND_TAG = "<same_friend>";
+    private static final long POST_CHAT_SUPPRESS_TTL_MS = 2_000L;
+
+    private record SuppressedPostChat(
+            FPlayer sender,
+            long expiresAtMillis,
+            AtomicBoolean nullReceiverConsumed,
+            AtomicBoolean spyConsumed,
+            AtomicBoolean bubbleConsumed
+    ) {}
+
+    private record PlayerSession(long seq, boolean quit) {}
 
     private final SocialCore core;
     private final SocialChatDispatcher chatDispatcher;
@@ -66,13 +86,17 @@ public final class PulseSocialListener implements PulseListener {
     private final FileFacade fileFacade;
     private final MessagePipeline pipeline;
     private final Supplier<SocialMessageConfig> messageConfigSupplier;
+    private final NetworkPresenceCache presenceCache;
+    private final Map<UUID, SuppressedPostChat> suppressedPostChat = new ConcurrentHashMap<>();
+    private final AtomicLong sessionCounter = new AtomicLong();
+    private final Map<UUID, PlayerSession> latestSessionByPlayer = new ConcurrentHashMap<>();
     private volatile boolean active = true;
 
     public PulseSocialListener(SocialCore core, SocialChatDispatcher chatDispatcher,
                                FPlayerService fPlayerService, SocialService pulseSocialService,
                                MessagePipeline pipeline,
                                Supplier<SocialMessageConfig> messageConfigSupplier) {
-        this(core, chatDispatcher, fPlayerService, pulseSocialService, null, null, null, pipeline, messageConfigSupplier);
+        this(core, chatDispatcher, fPlayerService, pulseSocialService, null, null, null, pipeline, messageConfigSupplier, null);
     }
 
     public PulseSocialListener(SocialCore core, SocialChatDispatcher chatDispatcher,
@@ -80,6 +104,16 @@ public final class PulseSocialListener implements PulseListener {
                                PlayerSwitchService playerSwitchService, ProxyRegistry proxyRegistry,
                                FileFacade fileFacade, MessagePipeline pipeline,
                                Supplier<SocialMessageConfig> messageConfigSupplier) {
+        this(core, chatDispatcher, fPlayerService, pulseSocialService, playerSwitchService, proxyRegistry,
+                fileFacade, pipeline, messageConfigSupplier, null);
+    }
+
+    public PulseSocialListener(SocialCore core, SocialChatDispatcher chatDispatcher,
+                               FPlayerService fPlayerService, SocialService pulseSocialService,
+                               PlayerSwitchService playerSwitchService, ProxyRegistry proxyRegistry,
+                               FileFacade fileFacade, MessagePipeline pipeline,
+                               Supplier<SocialMessageConfig> messageConfigSupplier,
+                               NetworkPresenceCache presenceCache) {
         this.core = core;
         this.chatDispatcher = chatDispatcher;
         this.fPlayerService = fPlayerService;
@@ -89,6 +123,7 @@ public final class PulseSocialListener implements PulseListener {
         this.fileFacade = fileFacade;
         this.pipeline = pipeline;
         this.messageConfigSupplier = messageConfigSupplier;
+        this.presenceCache = presenceCache;
     }
 
     public void deactivate() {
@@ -103,12 +138,25 @@ public final class PulseSocialListener implements PulseListener {
 
         boolean networkProxy = isNetworkProxyActive();
         boolean firstLocalPlayer = fPlayerService != null && fPlayerService.getPlatformFPlayers().size() <= 1;
+        PlayerSession joinSession = new PlayerSession(sessionCounter.incrementAndGet(), false);
+        latestSessionByPlayer.put(player.uuid(), joinSession);
+        if (presenceCache != null) {
+            presenceCache.recordPresence(player.uuid(), player.withOnline(true), true);
+        }
         core.parties().onPlayerOnline(player.uuid());
         core.platform().scheduler().runAsync(() -> {
+            if (!active || core.isClosed()) return;
+            if (!joinSession.equals(latestSessionByPlayer.get(player.uuid()))) return;
             core.friends().loadPlayer(player.uuid(), player.name());
             core.parties().syncPlayerPartyFromStorage(player.uuid());
-            core.parties().getPartyOf(player.uuid())
-                    .ifPresent(party -> chatDispatcher.voiceBridge().onPartyJoined(player.uuid(), party));
+            if (!active || core.isClosed()
+                    || !joinSession.equals(latestSessionByPlayer.get(player.uuid()))) {
+                return;
+            }
+            if (!chatDispatcher.voiceBridge().isPlayerInAnyVoiceGroup(player.uuid())) {
+                core.parties().getPartyOf(player.uuid())
+                        .ifPresent(party -> chatDispatcher.voiceBridge().onPartyJoined(player.uuid(), party));
+            }
             if (firstLocalPlayer) {
                 core.channels().loadAllFromStorage();
             }
@@ -140,12 +188,34 @@ public final class PulseSocialListener implements PulseListener {
         }
         if (!firstTime) return event;
 
+        UUID uuid = player.uuid();
+        long proxyEventSeq = sessionCounter.incrementAndGet();
+        if (presenceCache != null) {
+            presenceCache.recordPresence(uuid, player.withOnline(true), true);
+        }
         core.platform().scheduler().runAsync(() -> {
-            core.friends().loadPlayer(player.uuid(), player.name());
-            core.parties().syncPlayerPartyFromStorage(player.uuid());
+            if (!isProxyLoginStillValid(player, proxyEventSeq)) return;
+            PlayerSession cur = latestSessionByPlayer.get(uuid);
+            boolean joinInProgressOrActive = (cur != null && !cur.quit());
+            if (!joinInProgressOrActive && !core.friends().hasCachedFriends(uuid)) {
+                core.friends().loadPlayer(uuid, player.name());
+                core.parties().syncPlayerPartyFromStorage(uuid);
+            }
+            if (!isProxyLoginStillValid(player, proxyEventSeq)) return;
             chatDispatcher.notifyFriendsPresence(player, true, true);
         });
         return event;
+    }
+
+    private boolean isProxyLoginStillValid(FPlayer player, long proxyEventSeq) {
+        if (!active || core.isClosed()) return false;
+        PlayerSession cur = latestSessionByPlayer.get(player.uuid());
+        if (cur != null) {
+            // Abort only if a quit happened AFTER this proxy login event (not an older quit from a prior session)
+            return !(cur.quit() && cur.seq() > proxyEventSeq);
+        }
+        // No session entry: either join hasn't fired yet or a quit+cleanup already finished
+        return chatDispatcher.isLocalPlayer(player);
     }
 
     @Pulse
@@ -155,18 +225,32 @@ public final class PulseSocialListener implements PulseListener {
         if (player == null || player.isUnknown() || player.isConsole()) return event;
 
         UUID uuid = player.uuid();
+        PlayerSession quitSession = new PlayerSession(sessionCounter.incrementAndGet(), true);
+        latestSessionByPlayer.put(uuid, quitSession);
+        suppressedPostChat.remove(uuid);
         boolean switching = playerSwitchService != null && playerSwitchService.isSwitching(uuid);
         if (switching) {
             // Player is moving to another backend server on the same proxy:
             // keep party active and suppress false offline friend notifications.
-            core.platform().scheduler().runAsync(() -> core.friends().unloadPlayer(uuid));
+            core.platform().scheduler().runAsync(() -> {
+                if (core.isClosed()) return;
+                if (!quitSession.equals(latestSessionByPlayer.get(uuid))) return;
+                core.friends().unloadPlayer(uuid);
+                latestSessionByPlayer.remove(uuid, quitSession);
+            });
             return event;
         }
 
-        core.parties().onPlayerOffline(uuid, core.platform()::isPlayerOnline);
+        if (presenceCache != null) {
+            presenceCache.recordPresence(uuid, player.withOnline(false), false);
+        }
         core.platform().scheduler().runAsync(() -> {
+            if (core.isClosed()) return;
+            if (!quitSession.equals(latestSessionByPlayer.get(uuid))) return;
+            core.parties().onPlayerOffline(uuid, core.platform()::isPlayerOnline);
             chatDispatcher.notifyFriendsPresence(player, false, true);
             core.friends().unloadPlayer(uuid);
+            latestSessionByPlayer.remove(uuid, quitSession);
         });
         return event;
     }
@@ -183,9 +267,40 @@ public final class PulseSocialListener implements PulseListener {
     @Pulse(priority = Event.Priority.LOW)
     public Event onMessagePrepare(MessagePrepareEvent event) {
         if (!active || event.cancelled()) return event;
-        if (event.moduleName() != ModuleName.MESSAGE_CHAT) return event;
 
+        ModuleName module = event.moduleName();
         MessageContext ctx = event.messageContext();
+        if (ctx == null) return event;
+
+        // Suppress FlectonePulse ChatModuleImpl post-dispatch side effects (null_receiver, duplicate /spy, bubbles)
+        // triggered immediately after we cancelled a social chat MessagePrepareEvent.
+        if (module == ModuleName.COMMAND_SPY) {
+            if (!SocialChatDispatcher.isDispatchingSocialSpy()
+                    && ctx instanceof SpyMessageContext spyCtx
+                    && isChatSpyAction(spyCtx.action())
+                    && ctx.sender() instanceof FPlayer sp
+                    && consumeSuppressedSpy(sp.uuid())) {
+                return event.withCancelled(true);
+            }
+            return event;
+        }
+        if (module == ModuleName.MESSAGE_BUBBLE) {
+            if (ctx.sender() instanceof FPlayer sp && consumeSuppressedBubble(sp.uuid())) {
+                return event.withCancelled(true);
+            }
+            return event;
+        }
+
+        if (module != ModuleName.MESSAGE_CHAT) return event;
+
+        // ChatModuleImpl#checkReceiversLater dispatches a MESSAGE_CHAT without ChatMessageContext
+        if (!(ctx instanceof ChatMessageContext) && !(ctx instanceof StringMessageContext)) {
+            if (consumeMatchingSuppressedNullReceiver(event, ctx)) {
+                return event.withCancelled(true);
+            }
+            return event;
+        }
+
         FEntity senderEntity = ctx.sender();
         if (!(senderEntity instanceof FPlayer sender) || sender.isUnknown() || sender.isConsole()) {
             return event;
@@ -196,44 +311,132 @@ public final class PulseSocialListener implements PulseListener {
         if (rawMessage == null || rawMessage.isBlank()) return event;
 
         // 1. Native FlectonePulse chats registered via PulseChatRegistrar (triggers & /chatsetting)
+        // Note: ChatModuleImpl already verified native cooldown before firing MessagePrepareEvent.
         if (ctx instanceof ChatMessageContext chatCtx) {
             String chatName = chatCtx.chat().name();
             if (PulseChatRegistrar.CHAT_PARTY.equals(chatName)) {
-                chatDispatcher.sendPartyChat(sender, rawMessage, true);
+                markSuppressedPostChat(sender);
+                chatDispatcher.sendPartyChat(sender, rawMessage, true, false);
                 return event.withCancelled(true);
             }
             if (PulseChatRegistrar.CHAT_FRIENDS.equals(chatName)) {
-                chatDispatcher.sendFriendChat(sender, rawMessage, true);
+                markSuppressedPostChat(sender);
+                chatDispatcher.sendFriendChat(sender, rawMessage, true, false);
                 return event.withCancelled(true);
             }
             if (PulseChatRegistrar.CHAT_CHANNEL.equals(chatName)) {
-                routeChannelChat(sender, rawMessage);
+                markSuppressedPostChat(sender);
+                routeChannelChat(sender, rawMessage, false);
                 return event.withCancelled(true);
             }
 
             // Player is speaking in a non-social FlectonePulse chat (e.g. global/local via /chatsetting
             // or an explicit trigger like "!hello"). Only honour explicit social prefix triggers here
             // and never hijack the message with a stale core ChatMode.
-            Optional<SocialChatRouter.RouteDecision> triggerOpt = core.chatRouter().resolveTriggerOnly(rawMessage);
+            Optional<SocialChatRouter.RouteDecision> triggerOpt = core.chatRouter().resolveTriggerOnly(sender.uuid(), rawMessage);
             if (triggerOpt.isEmpty()) {
+                suppressedPostChat.remove(sender.uuid());
                 syncStaleChatModeAsync(sender);
                 return event;
             }
-            return dispatchRouteDecision(event, sender, triggerOpt.get());
+            markSuppressedPostChat(sender);
+            return dispatchRouteDecision(event, sender, triggerOpt.get(), true);
         }
 
         // 2. Fallback for platforms/contexts without ChatMessageContext
         Optional<SocialChatRouter.RouteDecision> decisionOpt =
                 core.chatRouter().resolve(sender.uuid(), sender.name(), rawMessage);
-        if (decisionOpt.isEmpty()) return event;
-        return dispatchRouteDecision(event, sender, decisionOpt.get());
+        if (decisionOpt.isEmpty()) {
+            suppressedPostChat.remove(sender.uuid());
+            return event;
+        }
+        markSuppressedPostChat(sender);
+        return dispatchRouteDecision(event, sender, decisionOpt.get(), true);
     }
 
-    private Event dispatchRouteDecision(MessagePrepareEvent event, FPlayer sender, SocialChatRouter.RouteDecision decision) {
+    private void markSuppressedPostChat(FPlayer sender) {
+        if (sender == null || sender.uuid() == null) return;
+        suppressedPostChat.put(sender.uuid(), new SuppressedPostChat(
+                sender,
+                System.currentTimeMillis() + POST_CHAT_SUPPRESS_TTL_MS,
+                new AtomicBoolean(false),
+                new AtomicBoolean(false),
+                new AtomicBoolean(false)));
+    }
+
+    private static boolean isChatSpyAction(String action) {
+        return action != null && action.startsWith("chat");
+    }
+
+    private boolean consumeSuppressedSpy(UUID playerUuid) {
+        SuppressedPostChat entry = getValidSuppressedPostChat(playerUuid);
+        return entry != null && entry.spyConsumed().compareAndSet(false, true);
+    }
+
+    private boolean consumeSuppressedBubble(UUID playerUuid) {
+        SuppressedPostChat entry = getValidSuppressedPostChat(playerUuid);
+        return entry != null && entry.bubbleConsumed().compareAndSet(false, true);
+    }
+
+    private boolean consumeMatchingSuppressedNullReceiver(MessagePrepareEvent event, MessageContext ctx) {
+        UUID directUuid = extractPlayerUuid(ctx.sender());
+        if (directUuid == null) directUuid = extractPlayerUuid(ctx.receiver());
+        if (directUuid != null) {
+            SuppressedPostChat entry = getValidSuppressedPostChat(directUuid);
+            return entry != null && entry.nullReceiverConsumed().compareAndSet(false, true);
+        }
+        if (event.receivers() != null && event.receivers().size() == 1) {
+            FPlayer only = event.receivers().iterator().next();
+            UUID receiverUuid = extractPlayerUuid(only);
+            if (receiverUuid != null) {
+                SuppressedPostChat entry = getValidSuppressedPostChat(receiverUuid);
+                return entry != null && entry.nullReceiverConsumed().compareAndSet(false, true);
+            }
+        }
+        var metadata = event.eventMetadata();
+        if (metadata != null && metadata.filter() != null && !suppressedPostChat.isEmpty()) {
+            long now = System.currentTimeMillis();
+            for (var it : suppressedPostChat.entrySet()) {
+                SuppressedPostChat entry = it.getValue();
+                if (now > entry.expiresAtMillis()) {
+                    suppressedPostChat.remove(it.getKey(), entry);
+                    continue;
+                }
+                if (entry.sender() != null
+                        && !entry.nullReceiverConsumed().get()
+                        && metadata.filter().test(entry.sender())
+                        && entry.nullReceiverConsumed().compareAndSet(false, true)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private SuppressedPostChat getValidSuppressedPostChat(UUID playerUuid) {
+        if (playerUuid == null) return null;
+        SuppressedPostChat entry = suppressedPostChat.get(playerUuid);
+        if (entry == null) return null;
+        if (System.currentTimeMillis() > entry.expiresAtMillis()) {
+            suppressedPostChat.remove(playerUuid, entry);
+            return null;
+        }
+        return entry;
+    }
+
+    private static UUID extractPlayerUuid(FEntity entity) {
+        if (entity instanceof FPlayer fp && !fp.isUnknown() && !fp.isConsole()) {
+            return fp.uuid();
+        }
+        return null;
+    }
+
+    private Event dispatchRouteDecision(MessagePrepareEvent event, FPlayer sender,
+                                        SocialChatRouter.RouteDecision decision, boolean checkCooldown) {
         boolean routed = switch (decision.targetMode()) {
-            case PARTY -> chatDispatcher.sendPartyChat(sender, decision.strippedMessage(), true);
-            case FRIENDS -> chatDispatcher.sendFriendChat(sender, decision.strippedMessage(), true);
-            case CHANNEL -> chatDispatcher.sendChannelChat(sender, decision.channelName(), decision.strippedMessage(), true);
+            case PARTY -> chatDispatcher.sendPartyChat(sender, decision.strippedMessage(), true, checkCooldown);
+            case FRIENDS -> chatDispatcher.sendFriendChat(sender, decision.strippedMessage(), true, checkCooldown);
+            case CHANNEL -> chatDispatcher.sendChannelChat(sender, decision.channelName(), decision.strippedMessage(), true, checkCooldown);
             case DEFAULT -> false;
         };
 
@@ -245,20 +448,31 @@ public final class PulseSocialListener implements PulseListener {
 
     private void syncStaleChatModeAsync(FPlayer sender) {
         SocialSettings cached = core.friends().getCachedSettings(sender.uuid()).orElse(null);
-        if (cached != null && cached.chatMode() != ChatMode.DEFAULT) {
-            core.platform().scheduler().runAsync(() ->
-                    core.friends().setChatMode(sender.uuid(), sender.name(), ChatMode.DEFAULT, cached.activeChannelName()));
+        if (cached != null && cached.chatMode() != ChatMode.DEFAULT && !core.isClosed()) {
+            core.platform().scheduler().runAsync(() -> {
+                if (core.isClosed()) return;
+                // Do not reset toggled social chat mode when the player used a one-off trigger (e.g. "!global")
+                if (pulseSocialService != null) {
+                    String currentPulseChat = pulseSocialService.getSetting(sender, SettingText.CHAT_NAME);
+                    if (PulseChatRegistrar.CHAT_PARTY.equals(currentPulseChat)
+                            || PulseChatRegistrar.CHAT_FRIENDS.equals(currentPulseChat)
+                            || PulseChatRegistrar.CHAT_CHANNEL.equals(currentPulseChat)) {
+                        return;
+                    }
+                }
+                core.friends().setChatMode(sender.uuid(), sender.name(), ChatMode.DEFAULT, cached.activeChannelName());
+            });
         }
     }
 
-    private void routeChannelChat(FPlayer sender, String rawMessage) {
+    private void routeChannelChat(FPlayer sender, String rawMessage, boolean checkCooldown) {
         String trimmed = rawMessage.trim();
         int space = trimmed.indexOf(' ');
         if (space > 0 && space < trimmed.length() - 1) {
             String candidateName = trimmed.substring(0, space);
             Optional<CustomChannel> explicit = core.channels().getChannel(candidateName);
             if (explicit.isPresent() && explicit.get().isMember(sender.uuid())) {
-                chatDispatcher.sendChannelChat(sender, explicit.get().name(), trimmed.substring(space + 1).trim(), true);
+                chatDispatcher.sendChannelChat(sender, explicit.get().name(), trimmed.substring(space + 1).trim(), true, checkCooldown);
                 return;
             }
         }
@@ -271,9 +485,9 @@ public final class PulseSocialListener implements PulseListener {
             }
         }
         if (activeChannel != null && !activeChannel.isBlank()) {
-            chatDispatcher.sendChannelChat(sender, activeChannel, trimmed, true);
+            chatDispatcher.sendChannelChat(sender, activeChannel, trimmed, true, checkCooldown);
         } else {
-            chatDispatcher.sendChannelChat(sender, "", trimmed, true);
+            chatDispatcher.sendNoActiveChannel(sender);
         }
     }
 
@@ -287,24 +501,30 @@ public final class PulseSocialListener implements PulseListener {
         if (!active || event.cancelled()) return event;
         MessageContext ctx = event.context();
         FEntity senderEntity = ctx.sender();
-        if (!(senderEntity instanceof FPlayer sender) || sender.isUnknown() || sender.isConsole()) {
+        if (!(senderEntity instanceof FPlayer sender) || sender.isConsole()) {
+            return event;
+        }
+        // Allow synthetic cross-server senders (id == UNKNOWN_ID with real remote UUID) to expand social/relational tags
+        UUID senderUuid = sender.uuid();
+        if (senderUuid == null || (sender.isUnknown() && senderUuid.equals(FPlayer.UNKNOWN.uuid()))) {
+            return event;
+        }
+
+        // Only expand custom and relational placeholders in server templates, never in untrusted player messages
+        if (ctx.isFlag(MessageFlag.PLAYER_MESSAGE)) {
             return event;
         }
 
         MessageContext updated = ctx;
-
-        // Relational placeholders (only expanded in templates, never in untrusted player messages)
-        if (!updated.isFlag(MessageFlag.PLAYER_MESSAGE)) {
-            String raw = updated.message();
-            if (raw.contains(SAME_PARTY_TAG)) {
-                String replacement = resolveSamePartyText(sender, updated.receiver());
-                updated = updated.withMessage(raw.replace(SAME_PARTY_TAG, replacement));
-                raw = updated.message();
-            }
-            if (raw.contains(SAME_FRIEND_TAG)) {
-                String replacement = resolveSameFriendText(sender, updated.receiver());
-                updated = updated.withMessage(raw.replace(SAME_FRIEND_TAG, replacement));
-            }
+        String raw = updated.message();
+        if (raw.contains(SAME_PARTY_TAG)) {
+            String replacement = resolveSamePartyText(sender, updated.receiver());
+            updated = updated.withMessage(raw.replace(SAME_PARTY_TAG, replacement));
+            raw = updated.message();
+        }
+        if (raw.contains(SAME_FRIEND_TAG)) {
+            String replacement = resolveSameFriendText(sender, updated.receiver());
+            updated = updated.withMessage(raw.replace(SAME_FRIEND_TAG, replacement));
         }
 
         if (updated.hasTag("party_name")) {
@@ -343,18 +563,15 @@ public final class PulseSocialListener implements PulseListener {
         }
         if (updated.hasTag("friends_online")) {
             TagResolver r = pipeline.resolver("friends_online", (queue, context) -> {
-                boolean respectVanish = core.featureConfig().respectVanish();
-                Set<UUID> friendIds = core.friends().getCachedFriendUuids(sender.uuid());
-                int online = 0;
-                for (UUID id : friendIds) {
-                    FPlayer fp = fPlayerService.getFPlayer(id);
-                    if (fp.isUnknown() || !fp.isOnline()) continue;
-                    if (respectVanish && pulseSocialService != null && !pulseSocialService.canSeeVanished(fp, sender)) {
-                        continue;
-                    }
-                    online++;
-                }
+                int online = PulsePlayerLookup.countVisibleOnlineFriends(core, fPlayerService, pulseSocialService, sender);
                 return Tag.selfClosingInserting(Component.text(String.valueOf(online)));
+            });
+            updated = updated.addTagResolver(r);
+        }
+        if (updated.hasTag("voice_in")) {
+            TagResolver r = pipeline.resolver("voice_in", (queue, context) -> {
+                boolean inVoice = chatDispatcher.voiceBridge().isPlayerInAnyVoiceGroup(sender.uuid());
+                return Tag.selfClosingInserting(Component.text(String.valueOf(inVoice)));
             });
             updated = updated.addTagResolver(r);
         }
@@ -364,32 +581,24 @@ public final class PulseSocialListener implements PulseListener {
 
     private String resolveSamePartyText(FPlayer sender, FPlayer receiver) {
         SocialMessageConfig cfg = messageConfigSupplier != null ? messageConfigSupplier.get() : null;
-        if (cfg == null) return "";
-        SocialMessageConfig.SameParty sameParty = cfg.safePlaceholders().safeSameParty();
-        if (!sameParty.enable()) return "";
-        if (receiver == null || receiver.isUnknown() || receiver.isConsole()) {
-            return sameParty.safeNotInParty();
-        }
-        boolean matched;
-        if (sender.uuid().equals(receiver.uuid())) {
-            matched = sameParty.includeSelf() && core.parties().getPartyOf(sender.uuid()).isPresent();
-        } else {
-            matched = core.parties().areInSameParty(sender.uuid(), receiver.uuid());
-        }
-        return matched ? sameParty.safeInParty() : sameParty.safeNotInParty();
+        UUID receiverUuid = (receiver == null || receiver.isUnknown() || receiver.isConsole()) ? null : receiver.uuid();
+        return RelationalPlaceholderFormatter.formatSameParty(
+                cfg,
+                receiverUuid,
+                sender.uuid(),
+                uuid -> core.parties().getPartyOf(uuid).isPresent(),
+                core.parties()::areInSameParty
+        );
     }
 
     private String resolveSameFriendText(FPlayer sender, FPlayer receiver) {
         SocialMessageConfig cfg = messageConfigSupplier != null ? messageConfigSupplier.get() : null;
-        if (cfg == null) return "";
-        SocialMessageConfig.SameFriend sameFriend = cfg.safePlaceholders().safeSameFriend();
-        if (!sameFriend.enable()) return "";
-        if (receiver == null || receiver.isUnknown() || receiver.isConsole()
-                || sender.uuid().equals(receiver.uuid())) {
-            return sameFriend.safeNotFriend();
-        }
-        return core.friends().areFriendsCached(sender.uuid(), receiver.uuid())
-                ? sameFriend.safeIsFriend()
-                : sameFriend.safeNotFriend();
+        UUID receiverUuid = (receiver == null || receiver.isUnknown() || receiver.isConsole()) ? null : receiver.uuid();
+        return RelationalPlaceholderFormatter.formatSameFriend(
+                cfg,
+                receiverUuid,
+                sender.uuid(),
+                core.friends()::areFriendsCached
+        );
     }
 }

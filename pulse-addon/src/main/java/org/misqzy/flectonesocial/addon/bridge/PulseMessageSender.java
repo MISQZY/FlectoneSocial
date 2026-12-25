@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -184,7 +185,70 @@ public final class PulseMessageSender {
         return chatType == null || Boolean.TRUE.equals(chatType.enable());
     }
 
+    /** Resolves FlectonePulse's native {@link Chat} definition (config + permissions) for a social chat key. */
+    public Chat resolveNativeChat(String pulseChatKey) {
+        ChatModule activeChat = this.chatModule;
+        if (activeChat == null || pulseChatKey == null) return null;
+        Message.Chat.Type chatType = activeChat.config().types().get(pulseChatKey);
+        if (chatType == null) return null;
+        Permission.Message.Chat.Type chatPerm = activeChat.permission() != null
+                ? activeChat.permission().types().get(pulseChatKey)
+                : null;
+        return new Chat(pulseChatKey, chatType, chatPerm);
+    }
+
+    /** Returns the cooldown owner prefix matching FlectonePulse's native ChatModule key when available. */
+    public String cooldownOwnerKey(String pulseChatKey) {
+        ChatModule activeChat = this.chatModule;
+        if (activeChat != null && pulseChatKey != null) {
+            return activeChat.getClass().getName() + pulseChatKey;
+        }
+        return "flectonesocial:chat:" + safe(pulseChatKey);
+    }
+
+    /**
+     * Dispatches FlectonePulse's native {@code null_receiver} message when enabled for the chat type
+     * and nobody besides the sender could receive the message.
+     */
+    public void sendNullReceiver(FPlayer author, String pulseChatKey) {
+        MessageDispatcher active = this.dispatcher;
+        ChatModule activeChat = this.chatModule;
+        if (active == null || activeChat == null || author == null || author.isUnknown() || pulseChatKey == null) return;
+        Message.Chat.Type chatType = activeChat.config().types().get(pulseChatKey);
+        if (chatType == null || chatType.nullReceiver() == null
+                || !Boolean.TRUE.equals(chatType.nullReceiver().enable())) {
+            return;
+        }
+        Destination dest = chatType.nullReceiver().destination();
+        if (dest == null) dest = Destination.EMPTY_CHAT;
+        active.dispatch(EventMetadata.builder()
+                .filter(author)
+                .range(Range.Type.PLAYER)
+                .destination(dest)
+                .messageContext(target -> {
+                    var chatLoc = activeChat.localization(target);
+                    String text = chatLoc != null ? safe(chatLoc.nullReceiver()) : "";
+                    var builder = MessageContext.builder()
+                            .module(ModuleName.ADDON)
+                            .sender(target)
+                            .receiver(target)
+                            .message(text);
+                    for (MessageFlag flag : SYSTEM_DISABLED_FLAGS) {
+                        builder.flag(flag, false);
+                    }
+                    return builder.build();
+                })
+                .build());
+    }
+
     public void sendChat(FPlayer sender, String senderName, Collection<FPlayer> receivers,
+                         String pulseChatKey,
+                         Map<String, String> placeholders, String rawPlayerMessage) {
+        sendChat(sender != null ? sender.uuid() : null, sender, senderName, receivers,
+                pulseChatKey, placeholders, rawPlayerMessage);
+    }
+
+    public void sendChat(UUID senderUuid, FPlayer sender, String senderName, Collection<FPlayer> receivers,
                          String pulseChatKey,
                          Map<String, String> placeholders, String rawPlayerMessage) {
         MessageDispatcher active = this.dispatcher;
@@ -205,17 +269,27 @@ public final class PulseMessageSender {
         String safeFallbackMessage = escapeMiniMessage(rawPlayerMessage);
         String resolvedSenderName = safe(senderName);
         boolean knownSender = sender != null && !sender.isUnknown();
+        // Never substitute receiver as effectiveSender for unknown remote senders: doing so would evaluate
+        // MiniMessage/chat permissions against the receiver (e.g. an OP/admin) and leak receiver tags.
+        FPlayer effectiveSender = knownSender
+                ? sender
+                : FPlayer.builder()
+                        .id(FPlayer.UNKNOWN_ID)
+                        .type(FPlayer.PLAYER_TYPE)
+                        .uuid(senderUuid != null ? senderUuid : FPlayer.UNKNOWN.uuid())
+                        .name(resolvedSenderName.isEmpty() ? FPlayer.UNKNOWN.name() : resolvedSenderName)
+                        .online(true)
+                        .build();
 
         Destination destination = cfg.safeDestination();
         Pair<Sound, net.flectone.pulse.config.setting.PermissionSetting> sound = null;
         if (activeChat != null && pulseChatKey != null) {
-            Message.Chat.Type chatType = activeChat.config().types().get(pulseChatKey);
-            Permission.Message.Chat.Type chatPerm = activeChat.permission().types().get(pulseChatKey);
-            if (chatType != null) {
-                if (chatType.destination() != null) {
-                    destination = chatType.destination();
+            Chat resolvedChat = resolveNativeChat(pulseChatKey);
+            if (resolvedChat != null && resolvedChat.config() != null) {
+                if (resolvedChat.config().destination() != null) {
+                    destination = resolvedChat.config().destination();
                 }
-                sound = new Chat(pulseChatKey, chatType, chatPerm).sound();
+                sound = resolvedChat.sound();
             }
         }
 
@@ -235,7 +309,6 @@ public final class PulseMessageSender {
                         template = PulseChatRegistrar.defaultFormat(pulseChatKey);
                     }
 
-                    FPlayer effectiveSender = knownSender ? sender : receiver;
                     String formatted = applyPlaceholders(template, placeholders);
 
                     var builder = MessageContext.builder()
@@ -248,7 +321,7 @@ public final class PulseMessageSender {
                         TagResolver messageTag = activePipeline.messageTag(effectiveSender, receiver, rawPlayerMessage);
                         if (!knownSender && !resolvedSenderName.isEmpty()) {
                             // Cross-server sender is unknown locally: bind <display_name> explicitly so
-                            // receivers never see their own display_name as the remote sender.
+                            // receivers see the remote sender's name while keeping non-privileged permissions.
                             TagResolver displayNameTag = activePipeline.resolver(
                                     "display_name", Component.text(resolvedSenderName));
                             builder.message(formatted)

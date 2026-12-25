@@ -32,7 +32,7 @@ public final class StorageConfigLoader {
                 }
             }
             return StorageConfig.from(YamlConfigView.load(target));
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             PluginLog.warn(logger, "loading " + FILE_NAME + ", using default H2 config", e);
             return StorageConfig.defaultH2();
         }

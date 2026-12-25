@@ -24,6 +24,19 @@ public interface VoiceBridge {
         return false;
     }
 
+    /** Returns {@code true} if the player is currently connected to the specified managed voice group. */
+    default boolean isPlayerInVoiceGroup(UUID playerUuid, UUID groupId) {
+        return false;
+    }
+
+    /** Returns {@code true} if the player is currently connected to any managed party or channel voice group. */
+    default boolean isPlayerInAnyVoiceGroup(UUID playerUuid) {
+        return false;
+    }
+
+    /** Applies a cross-server voice state notification so switching servers preserves active voice membership. */
+    default void onRemoteVoiceState(UUID playerUuid, UUID groupId, boolean party, boolean active) {}
+
     /** Toggles the player's connection to their party's voice group. */
     default VoiceStatus togglePartyVoice(UUID playerUuid, Party party) {
         return VoiceStatus.UNAVAILABLE;

@@ -1,9 +1,10 @@
 package org.misqzy.flectonesocial.addon.bridge;
 
-import net.flectone.pulse.constant.SettingText;
 import net.flectone.pulse.model.entity.FPlayer;
 import net.flectone.pulse.module.command.spy.SpyModule;
+import net.flectone.pulse.module.message.chat.model.Chat;
 import net.flectone.pulse.platform.adapter.PlatformPlayerAdapter;
+import net.flectone.pulse.platform.sender.CooldownSender;
 import net.flectone.pulse.platform.sender.MuteSender;
 import net.flectone.pulse.service.FPlayerService;
 import net.flectone.pulse.service.SocialService;
@@ -11,7 +12,6 @@ import org.misqzy.flectonesocial.addon.config.SocialLocalization;
 import org.misqzy.flectonesocial.common.config.SocialFeatureConfig;
 import org.misqzy.flectonesocial.common.di.SocialCore;
 import org.misqzy.flectonesocial.common.domain.ChannelMember;
-import org.misqzy.flectonesocial.common.domain.ChatMode;
 import org.misqzy.flectonesocial.common.domain.CustomChannel;
 import org.misqzy.flectonesocial.common.domain.Party;
 import org.misqzy.flectonesocial.common.domain.SocialSettings;
@@ -32,34 +32,48 @@ import java.util.function.Function;
  */
 public final class SocialChatDispatcher {
 
+    private static final ThreadLocal<Boolean> DISPATCHING_SOCIAL_SPY = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
     private final SocialCore core;
     private final PulseMessageSender sender;
+    private final RemoteSyncHandler remoteSyncHandler;
     private volatile FPlayerService fPlayerService;
     private volatile SocialService pulseSocialService;
     private volatile MuteSender muteSender;
+    private volatile CooldownSender cooldownSender;
     private volatile SpyModule spyModule;
     private volatile PlatformPlayerAdapter platformPlayerAdapter;
+    private volatile NetworkPresenceCache presenceCache;
     private volatile SocialEventListener eventListener = SocialEventListener.NOOP;
     private volatile VoiceBridge voiceBridge = VoiceBridge.NOOP;
 
     public SocialChatDispatcher(SocialCore core, PulseMessageSender sender) {
         this.core = core;
         this.sender = sender;
+        this.remoteSyncHandler = new RemoteSyncHandler(core, sender, this);
     }
 
     public void attach(FPlayerService fPlayerService, SocialService pulseSocialService,
                        MuteSender muteSender, SpyModule spyModule) {
-        attach(fPlayerService, pulseSocialService, muteSender, spyModule, null);
+        attach(fPlayerService, pulseSocialService, muteSender, spyModule, null, null);
     }
 
     public void attach(FPlayerService fPlayerService, SocialService pulseSocialService,
                        MuteSender muteSender, SpyModule spyModule,
                        PlatformPlayerAdapter platformPlayerAdapter) {
+        attach(fPlayerService, pulseSocialService, muteSender, spyModule, platformPlayerAdapter, null);
+    }
+
+    public void attach(FPlayerService fPlayerService, SocialService pulseSocialService,
+                       MuteSender muteSender, SpyModule spyModule,
+                       PlatformPlayerAdapter platformPlayerAdapter,
+                       CooldownSender cooldownSender) {
         this.fPlayerService = fPlayerService;
         this.pulseSocialService = pulseSocialService;
         this.muteSender = muteSender;
         this.spyModule = spyModule;
         this.platformPlayerAdapter = platformPlayerAdapter;
+        this.cooldownSender = cooldownSender;
     }
 
     /** Returns {@code true} only when the player is connected to THIS backend server. */
@@ -103,11 +117,25 @@ public final class SocialChatDispatcher {
         this.voiceBridge = bridge == null ? VoiceBridge.NOOP : bridge;
     }
 
+    /** Returns {@code true} while this thread is dispatching FlectoneSocial's own /spy event. */
+    public static boolean isDispatchingSocialSpy() {
+        return Boolean.TRUE.equals(DISPATCHING_SOCIAL_SPY.get());
+    }
+
+    public void sendNoActiveChannel(FPlayer author) {
+        if (author == null || author.isUnknown()) return;
+        sender.sendSystem(author, loc -> loc.channel().listEmpty(), Map.of());
+    }
+
     public boolean sendPartyChat(FPlayer author, String message) {
-        return sendPartyChat(author, message, true);
+        return sendPartyChat(author, message, true, true);
     }
 
     public boolean sendPartyChat(FPlayer author, String message, boolean reportSpy) {
+        return sendPartyChat(author, message, reportSpy, true);
+    }
+
+    public boolean sendPartyChat(FPlayer author, String message, boolean reportSpy, boolean checkCooldown) {
         SocialFeatureConfig cfg = core.featureConfig();
         if (!cfg.partiesEnabled() || !sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_PARTY)) {
             sender.sendSystem(author, SocialLocalization::featureDisabled, Map.of());
@@ -120,48 +148,68 @@ public final class SocialChatDispatcher {
             sender.sendSystem(author, loc -> loc.party().notInParty(), Map.of());
             return false;
         }
+        if (checkCooldown && isOnCooldown(author, PulseChatRegistrar.CHAT_PARTY)) return false;
+
         Party party = partyOpt.get();
         Set<FPlayer> delivered = deliverPartyChatLocal(party, author, author.name(), message);
         if (reportSpy) {
             reportToSpy(author, PulseChatRegistrar.CHAT_PARTY, message, delivered, cfg);
         }
 
-        if (cfg.proxySyncEnabled() && core.messenger().isEnabled()) {
+        boolean proxyActive = cfg.proxySyncEnabled() && core.messenger().isEnabled();
+        if (proxyActive) {
             core.messenger().send(new SyncMessage.PartyChat(
                     core.platform().serverId(), party.id(), author.uuid(), author.name(), message));
+        }
+        if (!hasOtherRecipient(delivered, author) && (!proxyActive || party.size() <= 1)) {
+            sender.sendNullReceiver(author, PulseChatRegistrar.CHAT_PARTY);
         }
         return true;
     }
 
     public boolean sendFriendChat(FPlayer author, String message) {
-        return sendFriendChat(author, message, true);
+        return sendFriendChat(author, message, true, true);
     }
 
     public boolean sendFriendChat(FPlayer author, String message, boolean reportSpy) {
+        return sendFriendChat(author, message, reportSpy, true);
+    }
+
+    public boolean sendFriendChat(FPlayer author, String message, boolean reportSpy, boolean checkCooldown) {
         SocialFeatureConfig cfg = core.featureConfig();
         if (!cfg.friendsEnabled() || !sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_FRIENDS)) {
             sender.sendSystem(author, SocialLocalization::featureDisabled, Map.of());
             return false;
         }
         if (isMuted(author, cfg)) return false;
+        if (checkCooldown && isOnCooldown(author, PulseChatRegistrar.CHAT_FRIENDS)) return false;
 
         Set<FPlayer> delivered = deliverFriendChatLocal(author.uuid(), author, author.name(), message);
         if (reportSpy) {
             reportToSpy(author, PulseChatRegistrar.CHAT_FRIENDS, message, delivered, cfg);
         }
 
-        if (cfg.proxySyncEnabled() && core.messenger().isEnabled()) {
+        boolean proxyActive = cfg.proxySyncEnabled() && core.messenger().isEnabled();
+        if (proxyActive) {
             core.messenger().send(new SyncMessage.FriendChat(
                     core.platform().serverId(), author.uuid(), author.name(), message));
+        }
+        if (!hasOtherRecipient(delivered, author)
+                && (!proxyActive || core.friends().getCachedFriendUuids(author.uuid()).isEmpty())) {
+            sender.sendNullReceiver(author, PulseChatRegistrar.CHAT_FRIENDS);
         }
         return true;
     }
 
     public boolean sendChannelChat(FPlayer author, String channelName, String message) {
-        return sendChannelChat(author, channelName, message, true);
+        return sendChannelChat(author, channelName, message, true, true);
     }
 
     public boolean sendChannelChat(FPlayer author, String channelName, String message, boolean reportSpy) {
+        return sendChannelChat(author, channelName, message, reportSpy, true);
+    }
+
+    public boolean sendChannelChat(FPlayer author, String channelName, String message, boolean reportSpy, boolean checkCooldown) {
         SocialFeatureConfig cfg = core.featureConfig();
         if (!cfg.channelsEnabled() || !sender.isNativeChatEnabled(PulseChatRegistrar.CHAT_CHANNEL)) {
             sender.sendSystem(author, SocialLocalization::featureDisabled, Map.of());
@@ -184,6 +232,7 @@ public final class SocialChatDispatcher {
             sender.sendSystem(author, loc -> loc.channel().youAreMuted(), Map.of("channel", channel.name()));
             return false;
         }
+        if (checkCooldown && isOnCooldown(author, PulseChatRegistrar.CHAT_CHANNEL)) return false;
 
         Set<FPlayer> delivered = deliverChannelChatLocal(channel, author, author.name(), message);
         if (reportSpy) {
@@ -191,9 +240,13 @@ public final class SocialChatDispatcher {
         }
         eventListener.onChannelMessage(channel, author.uuid(), author.name(), message);
 
-        if (cfg.proxySyncEnabled() && core.messenger().isEnabled()) {
+        boolean proxyActive = cfg.proxySyncEnabled() && core.messenger().isEnabled();
+        if (proxyActive) {
             core.messenger().send(new SyncMessage.ChannelChat(
                     core.platform().serverId(), channel.name(), channel.tag(), author.uuid(), author.name(), message));
+        }
+        if (!hasOtherRecipient(delivered, author) && (!proxyActive || channel.members().size() <= 1)) {
+            sender.sendNullReceiver(author, PulseChatRegistrar.CHAT_CHANNEL);
         }
         return true;
     }
@@ -215,72 +268,19 @@ public final class SocialChatDispatcher {
         }
     }
 
-    public void handleRemoteSync(SyncMessage message) {
-        if (message.originServer().equals(core.platform().serverId())) return;
-        FPlayerService players = this.fPlayerService;
-        if (players == null) return;
-
-        if (message instanceof SyncMessage.PartyChat m) {
-            core.parties().getPartyById(m.partyId()).ifPresent(party -> {
-                FPlayer author = players.getFPlayer(m.senderUuid());
-                deliverPartyChatLocal(party, author.isUnknown() ? null : author, m.senderName(), m.message());
-            });
-        } else if (message instanceof SyncMessage.FriendChat m) {
-            FPlayer author = players.getFPlayer(m.senderUuid());
-            deliverFriendChatLocal(m.senderUuid(), author.isUnknown() ? null : author, m.senderName(), m.message());
-        } else if (message instanceof SyncMessage.ChannelChat m) {
-            core.channels().getChannel(m.channelName()).ifPresent(channel -> {
-                FPlayer author = players.getFPlayer(m.senderUuid());
-                deliverChannelChatLocal(channel, author.isUnknown() ? null : author, m.senderName(), m.message());
-            });
-        } else if (message instanceof SyncMessage.FriendPresence m) {
-            FPlayer target = players.getFPlayer(m.playerUuid());
-            SocialService pulseSocial = this.pulseSocialService;
-            boolean vanished = core.featureConfig().respectVanish() && pulseSocial != null
-                    && !target.isUnknown() && pulseSocial.isVanished(target);
-            deliverPresenceLocal(m.playerUuid(), m.playerName(), target.isUnknown() ? null : target, vanished, m.online());
-        } else if (message instanceof SyncMessage.FriendRequestSent m) {
-            FPlayer target = players.getFPlayer(m.targetUuid());
-            if (isLocalPlayer(target)) {
-                sender.sendNotify(target, loc -> loc.friend().requestReceived(), Map.of("sender", m.senderName()));
-            }
-        } else if (message instanceof SyncMessage.FriendAccepted m) {
-            FPlayer requester = players.getFPlayer(m.requesterUuid());
-            if (isLocalPlayer(requester)) {
-                sender.sendNotify(requester, loc -> loc.friend().requestAccepted(), Map.of("target", m.accepterName()));
-            }
-        } else if (message instanceof SyncMessage.PartyInviteSent m) {
-            FPlayer target = players.getFPlayer(m.targetUuid());
-            if (isLocalPlayer(target)) {
-                sender.sendNotify(target, loc -> loc.party().inviteReceived(), Map.of("sender", m.inviterName()));
-            }
-        } else if (message instanceof SyncMessage.PartyNotice m) {
-            deliverPartyNoticeLocal(m.recipients(), m.kind(), m.subject());
-            if (m.kind() == SyncMessage.PartyNoticeKind.KICKED
-                    || m.kind() == SyncMessage.PartyNoticeKind.DISBANDED) {
-                clearStalePartyChatAsync(m.partyId());
-            }
-        } else if (message instanceof SyncMessage.PartyUpdated m) {
-            voiceBridge.onPartyRenamed(m.party());
-            clearStalePartyChatAsync(m.party().id());
-        } else if (message instanceof SyncMessage.PartyDisbanded m) {
-            voiceBridge.onPartyDisbanded(m.partyId());
-            clearStalePartyChatAsync(m.partyId());
-        } else if (message instanceof SyncMessage.ChannelInvalidated m) {
-            voiceBridge.onChannelInvalidated(m.normalizedChannelName(), m.deleted());
-            clearStaleChannelChatAsync(m.normalizedChannelName(), m.deleted());
-        } else if (message instanceof SyncMessage.ChannelRenamed m) {
-            core.channels().getChannel(m.newName()).ifPresent(voiceBridge::onChannelRenamed);
-        } else if (message instanceof SyncMessage.ChannelInviteSent m) {
-            FPlayer target = players.getFPlayer(m.targetUuid());
-            if (isLocalPlayer(target)) {
-                sender.sendNotify(target, loc -> loc.channel().inviteReceived(),
-                        Map.of("sender", m.inviterName(), "channel", m.channelName()));
-            }
-        }
+    public void setPresenceCache(NetworkPresenceCache presenceCache) {
+        this.presenceCache = presenceCache;
     }
 
-    private void deliverPartyNoticeLocal(Set<UUID> recipients, SyncMessage.PartyNoticeKind kind, String subject) {
+    public void handleRemoteSync(SyncMessage message) {
+        handleRemoteSync(message, Set.of());
+    }
+
+    public void handleRemoteSync(SyncMessage message, Set<UUID> affectedMembers) {
+        remoteSyncHandler.handle(message, affectedMembers, fPlayerService, pulseSocialService, voiceBridge, presenceCache);
+    }
+
+    void deliverPartyNoticeLocal(Set<UUID> recipients, SyncMessage.PartyNoticeKind kind, String subject) {
         FPlayerService players = this.fPlayerService;
         if (players == null || recipients == null || recipients.isEmpty()) return;
 
@@ -306,97 +306,72 @@ public final class SocialChatDispatcher {
         };
 
         for (UUID memberUuid : recipients) {
-            FPlayer member = players.getFPlayer(memberUuid);
-            if (isLocalPlayer(member)) {
+            FPlayer member = resolveLocalOnlinePlayer(players, memberUuid);
+            if (member != null) {
                 sender.sendNotify(member, template, placeholders);
             }
         }
     }
 
-    private Set<FPlayer> deliverPartyChatLocal(Party party, FPlayer senderPlayer, String senderName, String message) {
+    Set<FPlayer> deliverPartyChatLocal(Party party, FPlayer senderPlayer, String senderName, String message) {
+        return deliverPartyChatLocal(party, senderPlayer != null ? senderPlayer.uuid() : null, senderPlayer, senderName, message);
+    }
+
+    Set<FPlayer> deliverPartyChatLocal(Party party, UUID senderUuid, FPlayer senderPlayer, String senderName, String message) {
         FPlayerService players = this.fPlayerService;
         if (players == null) return Set.of();
         Set<FPlayer> receivers = new LinkedHashSet<>();
         for (UUID memberUuid : party.members().keySet()) {
-            FPlayer member = players.getFPlayer(memberUuid);
-            if (isLocalPlayer(member) && !isIgnoredBy(member, senderPlayer)) {
+            FPlayer member = resolveLocalOnlinePlayer(players, memberUuid);
+            if (member != null && !isIgnoredBy(member, senderPlayer)) {
                 receivers.add(member);
             }
         }
-        sender.sendChat(senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_PARTY,
+        sender.sendChat(senderUuid, senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_PARTY,
                 Map.of("sender", senderName, "party", party.name()), message);
         return receivers;
     }
 
-    private Set<FPlayer> deliverFriendChatLocal(UUID senderUuid, FPlayer senderPlayer, String senderName, String message) {
-        FPlayerService players = this.fPlayerService;
-        if (players == null) return Set.of();
-        Set<FPlayer> receivers = new LinkedHashSet<>();
-        if (isLocalPlayer(senderPlayer)) {
-            receivers.add(senderPlayer);
-        }
-        // Check every local player's own loaded friends cache (works even when senderUuid is on another server!)
-        for (FPlayer local : players.getPlatformFPlayers()) {
-            if (local == null || local.isUnknown() || local.isConsole()) continue;
-            if (local.uuid().equals(senderUuid)) {
-                receivers.add(local);
-            } else if (core.friends().areFriendsCached(local.uuid(), senderUuid) && !isIgnoredBy(local, senderPlayer)) {
-                receivers.add(local);
+    Set<FPlayer> deliverFriendChatLocal(UUID senderUuid, FPlayer senderPlayer, String senderName, String message) {
+        Set<FPlayer> localFriends = collectLocalFriends(senderUuid, true, senderPlayer);
+        Set<FPlayer> receivers = new LinkedHashSet<>(localFriends.size());
+        for (FPlayer candidate : localFriends) {
+            if (candidate.uuid().equals(senderUuid) || !isIgnoredBy(candidate, senderPlayer)) {
+                receivers.add(candidate);
             }
         }
-        // Fallback for local sender cache (e.g. single-server or test mocks without getPlatformFPlayers)
-        for (UUID friendUuid : core.friends().getCachedFriendUuids(senderUuid)) {
-            FPlayer friend = players.getFPlayer(friendUuid);
-            if (isLocalPlayer(friend) && !isIgnoredBy(friend, senderPlayer)) {
-                receivers.add(friend);
-            }
-        }
-        sender.sendChat(senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_FRIENDS,
+        sender.sendChat(senderUuid, senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_FRIENDS,
                 Map.of("sender", senderName), message);
         return receivers;
     }
 
-    private Set<FPlayer> deliverChannelChatLocal(CustomChannel channel, FPlayer senderPlayer, String senderName, String message) {
+    Set<FPlayer> deliverChannelChatLocal(CustomChannel channel, FPlayer senderPlayer, String senderName, String message) {
+        return deliverChannelChatLocal(channel, senderPlayer != null ? senderPlayer.uuid() : null, senderPlayer, senderName, message);
+    }
+
+    Set<FPlayer> deliverChannelChatLocal(CustomChannel channel, UUID senderUuid, FPlayer senderPlayer, String senderName, String message) {
         FPlayerService players = this.fPlayerService;
         if (players == null) return Set.of();
         Set<FPlayer> receivers = new LinkedHashSet<>();
         for (UUID memberUuid : channel.members().keySet()) {
-            FPlayer member = players.getFPlayer(memberUuid);
-            if (isLocalPlayer(member) && !isIgnoredBy(member, senderPlayer)) {
+            FPlayer member = resolveLocalOnlinePlayer(players, memberUuid);
+            if (member != null && !isIgnoredBy(member, senderPlayer)) {
                 receivers.add(member);
             }
         }
-        sender.sendChat(senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_CHANNEL,
+        sender.sendChat(senderUuid, senderPlayer, senderName, receivers, PulseChatRegistrar.CHAT_CHANNEL,
                 Map.of("sender", senderName, "channel", channel.name(), "tag", channel.tag()), message);
         return receivers;
     }
 
-    private void deliverPresenceLocal(UUID playerUuid, String playerName, FPlayer targetPlayer,
+    void deliverPresenceLocal(UUID playerUuid, String playerName, FPlayer targetPlayer,
                                       boolean targetVanished, boolean online) {
-        FPlayerService players = this.fPlayerService;
-        if (players == null) return;
         SocialService pulseSocial = this.pulseSocialService;
         boolean respectVanish = core.featureConfig().respectVanish();
 
-        Set<FPlayer> localFriends = new LinkedHashSet<>();
-        // Check every local player's own loaded friends cache (works even when playerUuid is on another server!)
-        for (FPlayer local : players.getPlatformFPlayers()) {
-            if (local == null || local.isUnknown() || local.isConsole()) continue;
-            if (local.uuid().equals(playerUuid)) continue;
-            if (core.friends().areFriendsCached(local.uuid(), playerUuid)) {
-                localFriends.add(local);
-            }
-        }
-        for (UUID friendUuid : core.friends().getCachedFriendUuids(playerUuid)) {
-            FPlayer friend = players.getFPlayer(friendUuid);
-            if (isLocalPlayer(friend)) {
-                localFriends.add(friend);
-            }
-        }
-
-        for (FPlayer friend : localFriends) {
+        for (FPlayer friend : collectLocalFriends(playerUuid, false, targetPlayer)) {
             boolean notifyEnabled = core.friends().getCachedSettings(friend.uuid())
-                    .map(s -> s.friendNotifyEnabled())
+                    .map(SocialSettings::friendNotifyEnabled)
                     .orElse(true);
             if (!notifyEnabled) continue;
             if (respectVanish && targetVanished) {
@@ -410,52 +385,43 @@ public final class SocialChatDispatcher {
         }
     }
 
-    private void clearStalePartyChatAsync(UUID affectedPartyId) {
+    private Set<FPlayer> collectLocalFriends(UUID playerUuid, boolean includeSelf, FPlayer selfPlayer) {
         FPlayerService players = this.fPlayerService;
-        if (players == null) return;
-        core.platform().scheduler().runAsync(() -> {
-            SocialService pulseSocial = this.pulseSocialService;
-            for (FPlayer local : players.getPlatformFPlayers()) {
-                if (local == null || local.isUnknown() || local.isConsole()) continue;
-                if (core.parties().getPartyOf(local.uuid()).isPresent()) continue;
-
-                if (affectedPartyId != null) {
-                    voiceBridge.onPartyMemberLeft(local.uuid(), affectedPartyId);
-                }
-                if (pulseSocial != null
-                        && PulseChatRegistrar.CHAT_PARTY.equalsIgnoreCase(pulseSocial.getSetting(local, SettingText.CHAT_NAME))) {
-                    pulseSocial.saveSetting(local, SettingText.CHAT_NAME, null);
-                }
-                SocialSettings cached = core.friends().getCachedSettings(local.uuid()).orElse(null);
-                if (cached != null && cached.chatMode() == ChatMode.PARTY) {
-                    core.friends().setChatMode(local.uuid(), local.name(), ChatMode.DEFAULT, cached.activeChannelName());
+        if (players == null) return Set.of();
+        Set<FPlayer> result = new LinkedHashSet<>();
+        if (includeSelf && isLocalPlayer(selfPlayer)) {
+            result.add(selfPlayer);
+        }
+        if (core.friends().hasCachedFriends(playerUuid)) {
+            for (UUID friendUuid : core.friends().getCachedFriendUuids(playerUuid)) {
+                FPlayer friend = resolveLocalOnlinePlayer(players, friendUuid);
+                if (friend != null) {
+                    result.add(friend);
                 }
             }
-        });
+            return result;
+        }
+        // Remote/unloaded sender: scan local players' own loaded friend caches
+        for (FPlayer local : players.getPlatformFPlayers()) {
+            if (local == null || local.isUnknown() || local.isConsole()) continue;
+            if (local.uuid().equals(playerUuid)) {
+                if (includeSelf) result.add(local);
+            } else if (core.friends().areFriendsCached(local.uuid(), playerUuid)) {
+                result.add(local);
+            }
+        }
+        return result;
     }
 
-    private void clearStaleChannelChatAsync(String normalizedChannelName, boolean deleted) {
-        FPlayerService players = this.fPlayerService;
-        if (players == null || normalizedChannelName == null || normalizedChannelName.isBlank()) return;
-        core.platform().scheduler().runAsync(() -> {
-            SocialService pulseSocial = this.pulseSocialService;
-            Optional<CustomChannel> channelOpt = deleted
-                    ? Optional.empty()
-                    : core.channels().getChannel(normalizedChannelName);
-            for (FPlayer local : players.getPlatformFPlayers()) {
-                if (local == null || local.isUnknown() || local.isConsole()) continue;
-                SocialSettings cached = core.friends().getCachedSettings(local.uuid()).orElse(null);
-                if (cached == null || !normalizedChannelName.equalsIgnoreCase(cached.activeChannelName())) continue;
-                if (!deleted && channelOpt.map(c -> c.isMember(local.uuid())).orElse(false)) continue;
-
-                ChatMode nextMode = cached.chatMode() == ChatMode.CHANNEL ? ChatMode.DEFAULT : cached.chatMode();
-                core.friends().setChatMode(local.uuid(), local.name(), nextMode, null);
-                if (pulseSocial != null
-                        && PulseChatRegistrar.CHAT_CHANNEL.equalsIgnoreCase(pulseSocial.getSetting(local, SettingText.CHAT_NAME))) {
-                    pulseSocial.saveSetting(local, SettingText.CHAT_NAME, null);
-                }
-            }
-        });
+    /** Checks local platform online state BEFORE calling FPlayerService#getFPlayer to avoid SQL lookups for offline UUIDs. */
+    private FPlayer resolveLocalOnlinePlayer(FPlayerService players, UUID uuid) {
+        if (players == null || uuid == null) return null;
+        PlatformPlayerAdapter adapter = this.platformPlayerAdapter;
+        if (adapter != null && !adapter.isOnline(uuid)) {
+            return null;
+        }
+        FPlayer fp = players.getFPlayer(uuid);
+        return isLocalPlayer(fp) ? fp : null;
     }
 
     private boolean isMuted(FPlayer author, SocialFeatureConfig cfg) {
@@ -463,11 +429,26 @@ public final class SocialChatDispatcher {
         return cfg.respectMutes() && mute != null && author != null && mute.sendIfMuted(author);
     }
 
+    private boolean isOnCooldown(FPlayer author, String pulseChatKey) {
+        CooldownSender cooldown = this.cooldownSender;
+        if (cooldown == null || author == null || pulseChatKey == null) return false;
+        Chat chat = sender.resolveNativeChat(pulseChatKey);
+        if (chat == null || chat.cooldown() == null) return false;
+        return cooldown.sendIfCooldown(author, chat.cooldown(), sender.cooldownOwnerKey(pulseChatKey));
+    }
+
+    private static boolean hasOtherRecipient(Set<FPlayer> delivered, FPlayer author) {
+        if (delivered == null || delivered.isEmpty()) return false;
+        if (author == null) return true;
+        for (FPlayer fp : delivered) {
+            if (!author.uuid().equals(fp.uuid())) return true;
+        }
+        return false;
+    }
+
     private boolean isIgnoredBy(FPlayer receiver, FPlayer senderPlayer) {
-        if (!core.featureConfig().respectIgnores() || senderPlayer == null || receiver == null) return false;
-        if (receiver.uuid().equals(senderPlayer.uuid())) return false;
-        SocialService pulseSocial = this.pulseSocialService;
-        return pulseSocial != null && pulseSocial.isIgnored(receiver, senderPlayer);
+        return PulsePlayerLookup.isIgnoredBy(
+                this.pulseSocialService, core.featureConfig().respectIgnores(), receiver, senderPlayer);
     }
 
     private void reportToSpy(FPlayer author, String chatName, String message, Set<FPlayer> receivers, SocialFeatureConfig cfg) {
@@ -475,6 +456,11 @@ public final class SocialChatDispatcher {
         if (!cfg.spySocialChat() || spy == null || author == null) return;
         Set<FPlayer> seen = new LinkedHashSet<>(receivers);
         seen.add(author);
-        spy.checkChat(author, chatName, message, seen);
+        DISPATCHING_SOCIAL_SPY.set(Boolean.TRUE);
+        try {
+            spy.checkChat(author, chatName, message, seen);
+        } finally {
+            DISPATCHING_SOCIAL_SPY.remove();
+        }
     }
 }
